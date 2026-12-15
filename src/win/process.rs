@@ -1,0 +1,470 @@
+use std::ffi::c_void;
+use std::io;
+use std::mem::size_of;
+
+use windows::Wdk::System::SystemInformation::{
+    NtQuerySystemInformation, SystemProcessInformation,
+};
+use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, FILETIME, HANDLE, NTSTATUS};
+use windows::Win32::System::Threading::{
+    BELOW_NORMAL_PRIORITY_CLASS, GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, PROCESS_SUSPEND_RESUME,
+    QueryFullProcessImageNameW, SetPriorityClass,
+};
+use windows::Win32::System::WindowsProgramming::SYSTEM_PROCESS_INFORMATION;
+
+use super::{
+    LiveProcessInfo, OwnedHandle, ProcessEnumerator, SuspendedProcessRecord, WinMutateError,
+    exe_basename,
+};
+
+const STATUS_INFO_LENGTH_MISMATCH: NTSTATUS = NTSTATUS(0xC000_0004_u32 as i32);
+const PROCESS_IO_PRIORITY_CLASS: i32 = 33;
+const IO_PRIORITY_HINT_VERY_LOW: u32 = 0;
+
+/// Critical Windows system, DPing self, and anti-cheat process names that must never
+/// be throttled or suspended.
+const PROTECTED_PROCESS_NAMES: &[&str] = &[
+    "csrss.exe",
+    "lsass.exe",
+    "services.exe",
+    "wininit.exe",
+    "smss.exe",
+    "dwm.exe",
+    "system",
+    "registry",
+    "dping.exe",
+    "vgc.exe",
+    "vgk",
+    "vgk.sys",
+    "riotclientservices.exe",
+];
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct WinProcessEnumerator;
+
+/// Returns `true` when `pid` or `name` refers to a critical OS, self, or anti-cheat process.
+pub(crate) fn is_protected_process(pid: u32, name: &str) -> bool {
+    if pid == 0 || pid == 4 || pid == std::process::id() {
+        return true;
+    }
+    let base = exe_basename(name);
+    PROTECTED_PROCESS_NAMES
+        .iter()
+        .any(|protected| base.eq_ignore_ascii_case(protected))
+}
+
+fn ensure_mutable_process(pid: u32, provided_name: Option<&str>) -> Result<(), WinMutateError> {
+    if let Some(name) = provided_name {
+        if is_protected_process(pid, name) {
+            return Err(WinMutateError::ProtectedProcess(format!(
+                "refused to mutate protected process '{name}' (pid {pid})"
+            )));
+        }
+    } else if pid == 0 || pid == 4 || pid == std::process::id() {
+        return Err(WinMutateError::ProtectedProcess(format!(
+            "refused to mutate protected PID {pid}"
+        )));
+    }
+
+    // Verify live process table passively so protected processes cannot be bypassed by alias.
+    if let Ok(procs) = WinProcessEnumerator.list_processes() {
+        if let Some(live) = procs.iter().find(|p| p.pid == pid) {
+            if is_protected_process(pid, &live.name) {
+                return Err(WinMutateError::ProtectedProcess(format!(
+                    "refused to mutate protected process '{}' (pid {pid})",
+                    live.name
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn filetime_to_u64(ft: FILETIME) -> u64 {
+    ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
+}
+
+fn map_win32_err(err: windows::core::Error, context: &str) -> WinMutateError {
+    let code = (err.code().0 as u32) & 0xFFFF;
+    if code == ERROR_ACCESS_DENIED.0 {
+        WinMutateError::AccessDenied(format!("{context}: {err}"))
+    } else {
+        WinMutateError::Win32Error {
+            code,
+            context: format!("{context}: {err}"),
+        }
+    }
+}
+
+fn query_process_creation_and_name(handle: HANDLE) -> Result<(u64, Option<String>), WinMutateError> {
+    let mut create = FILETIME::default();
+    let mut exit = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    // SAFETY: `handle` is an open process handle with `PROCESS_QUERY_LIMITED_INFORMATION`.
+    unsafe {
+        GetProcessTimes(handle, &mut create, &mut exit, &mut kernel, &mut user)
+            .map_err(|e| map_win32_err(e, "GetProcessTimes"))?;
+    }
+
+    let mut buf = vec![0u16; 512];
+    let mut len = buf.len() as u32;
+    // SAFETY: `handle` is valid and `buf` is a writable UTF-16 buffer of `len` elements.
+    let name_opt = unsafe {
+        if QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            windows::core::PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok()
+        {
+            let slice = &buf[..(len as usize).min(buf.len())];
+            Some(String::from_utf16_lossy(slice))
+        } else {
+            None
+        }
+    };
+
+    Ok((filetime_to_u64(create), name_opt))
+}
+
+unsafe fn nt_set_information_process(
+    handle: HANDLE,
+    info_class: i32,
+    info: *const c_void,
+    info_len: u32,
+) -> NTSTATUS {
+    windows::core::link!("ntdll.dll" "system" fn NtSetInformationProcess(
+        process_handle: HANDLE,
+        process_information_class: i32,
+        process_information: *const c_void,
+        process_information_length: u32
+    ) -> NTSTATUS);
+    unsafe { NtSetInformationProcess(handle, info_class, info, info_len) }
+}
+
+unsafe fn nt_suspend_process(handle: HANDLE) -> NTSTATUS {
+    windows::core::link!("ntdll.dll" "system" fn NtSuspendProcess(process_handle: HANDLE) -> NTSTATUS);
+    unsafe { NtSuspendProcess(handle) }
+}
+
+unsafe fn nt_resume_process(handle: HANDLE) -> NTSTATUS {
+    windows::core::link!("ntdll.dll" "system" fn NtResumeProcess(process_handle: HANDLE) -> NTSTATUS);
+    unsafe { NtResumeProcess(handle) }
+}
+
+pub(crate) fn lower_process_priority_impl(pid: u32) -> Result<(), WinMutateError> {
+    ensure_mutable_process(pid, None)?;
+
+    // SAFETY: Only called on non-protected PIDs after runtime guard check.
+    let handle = unsafe {
+        OpenProcess(
+            PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION,
+            false,
+            pid,
+        )
+    }
+    .map_err(|e| map_win32_err(e, "OpenProcess(PROCESS_SET_INFORMATION)"))?;
+    let guard = OwnedHandle(handle);
+
+    if let Ok((_, Some(full_path))) = query_process_creation_and_name(guard.0) {
+        if is_protected_process(pid, &full_path) {
+            return Err(WinMutateError::ProtectedProcess(format!(
+                "refused to lower priority of protected process '{}'",
+                exe_basename(&full_path)
+            )));
+        }
+    }
+
+    // SAFETY: `guard.0` is an open handle with `PROCESS_SET_INFORMATION`.
+    unsafe {
+        SetPriorityClass(guard.0, BELOW_NORMAL_PRIORITY_CLASS)
+            .map_err(|e| map_win32_err(e, "SetPriorityClass"))?;
+    }
+
+    let io_hint = IO_PRIORITY_HINT_VERY_LOW;
+    // SAFETY: `guard.0` is valid and `io_hint` is a 4-byte `IO_PRIORITY_HINT`.
+    let status = unsafe {
+        nt_set_information_process(
+            guard.0,
+            PROCESS_IO_PRIORITY_CLASS,
+            (&raw const io_hint).cast(),
+            size_of::<u32>() as u32,
+        )
+    };
+    if status.0 < 0 {
+        return Err(WinMutateError::Win32Error {
+            code: status.0 as u32,
+            context: "NtSetInformationProcess(ProcessIoPriority)".to_string(),
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn suspend_process_impl(
+    pid: u32,
+    creation_time_100ns: u64,
+    name: &str,
+) -> Result<SuspendedProcessRecord, WinMutateError> {
+    ensure_mutable_process(pid, Some(name))?;
+
+    // SAFETY: Only called on non-protected PIDs after runtime guard check.
+    let handle = unsafe {
+        OpenProcess(
+            PROCESS_SUSPEND_RESUME | PROCESS_QUERY_LIMITED_INFORMATION,
+            false,
+            pid,
+        )
+    }
+    .map_err(|e| map_win32_err(e, "OpenProcess(PROCESS_SUSPEND_RESUME)"))?;
+    let guard = OwnedHandle(handle);
+
+    let (actual_create_time, full_path_opt) = query_process_creation_and_name(guard.0)?;
+    if creation_time_100ns != 0 && actual_create_time != creation_time_100ns {
+        return Err(WinMutateError::PidMismatch(format!(
+            "PID {pid} creation time mismatch: expected {creation_time_100ns}, live {actual_create_time}"
+        )));
+    }
+    if let Some(full_path) = &full_path_opt {
+        if is_protected_process(pid, full_path) {
+            return Err(WinMutateError::ProtectedProcess(format!(
+                "refused to suspend protected process '{}'",
+                exe_basename(full_path)
+            )));
+        }
+        if !exe_basename(full_path).eq_ignore_ascii_case(exe_basename(name)) {
+            return Err(WinMutateError::PidMismatch(format!(
+                "PID {pid} image mismatch: expected '{name}', live '{}'",
+                exe_basename(full_path)
+            )));
+        }
+    }
+
+    // SAFETY: `guard.0` is an open handle with `PROCESS_SUSPEND_RESUME`.
+    let status = unsafe { nt_suspend_process(guard.0) };
+    if status.0 < 0 {
+        return Err(WinMutateError::Win32Error {
+            code: status.0 as u32,
+            context: "NtSuspendProcess".to_string(),
+        });
+    }
+
+    Ok(SuspendedProcessRecord {
+        pid,
+        creation_time_100ns: actual_create_time,
+        image_name: exe_basename(name).to_string(),
+    })
+}
+
+pub(crate) fn resume_process_impl(rec: &SuspendedProcessRecord) -> Result<(), WinMutateError> {
+    ensure_mutable_process(rec.pid, Some(&rec.image_name))?;
+
+    // SAFETY: Only called on non-protected PIDs after runtime guard check.
+    let handle = unsafe {
+        OpenProcess(
+            PROCESS_SUSPEND_RESUME | PROCESS_QUERY_LIMITED_INFORMATION,
+            false,
+            rec.pid,
+        )
+    }
+    .map_err(|e| map_win32_err(e, "OpenProcess(PROCESS_SUSPEND_RESUME)"))?;
+    let guard = OwnedHandle(handle);
+
+    let (actual_create_time, full_path_opt) = query_process_creation_and_name(guard.0)?;
+    if actual_create_time != rec.creation_time_100ns {
+        return Err(WinMutateError::PidMismatch(format!(
+            "refused to resume recycled PID {}: expected {}, live {actual_create_time}",
+            rec.pid, rec.creation_time_100ns
+        )));
+    }
+    if let Some(full_path) = &full_path_opt {
+        if !exe_basename(full_path).eq_ignore_ascii_case(exe_basename(&rec.image_name)) {
+            return Err(WinMutateError::PidMismatch(format!(
+                "refused to resume recycled PID {}: expected '{}', live '{}'",
+                rec.pid,
+                rec.image_name,
+                exe_basename(full_path)
+            )));
+        }
+    }
+
+    // SAFETY: `guard.0` is an open handle with `PROCESS_SUSPEND_RESUME` and verified identity.
+    let status = unsafe { nt_resume_process(guard.0) };
+    if status.0 < 0 {
+        return Err(WinMutateError::Win32Error {
+            code: status.0 as u32,
+            context: "NtResumeProcess".to_string(),
+        });
+    }
+    Ok(())
+}
+
+impl ProcessEnumerator for WinProcessEnumerator {
+    /// Passively lists running processes using `NtQuerySystemInformation(SystemProcessInformation)`
+    /// without opening any process handles.
+    fn list_processes(&self) -> io::Result<Vec<LiveProcessInfo>> {
+        let mut buf_size: usize = 256 * 1024;
+        const MAX_BUF_SIZE: usize = 64 * 1024 * 1024;
+        let mut buf: Vec<u8> = Vec::new();
+        let mut returned_len: u32 = 0;
+
+        loop {
+            buf.resize(buf_size, 0);
+            // SAFETY: `buf` is uniquely owned and `buf.len()` bytes writable.
+            let status = unsafe {
+                NtQuerySystemInformation(
+                    SystemProcessInformation,
+                    buf.as_mut_ptr().cast(),
+                    buf.len() as u32,
+                    &mut returned_len,
+                )
+            };
+
+            if status == STATUS_INFO_LENGTH_MISMATCH {
+                let next_size = (returned_len as usize)
+                    .saturating_add(64 * 1024)
+                    .max(buf_size.saturating_mul(2));
+                if next_size > MAX_BUF_SIZE {
+                    return Err(io::Error::new(
+                        io::ErrorKind::OutOfMemory,
+                        "SystemProcessInformation exceeded maximum buffer limit",
+                    ));
+                }
+                buf_size = next_size;
+                continue;
+            }
+            if status.0 < 0 {
+                return Err(io::Error::other(format!(
+                    "NtQuerySystemInformation(SystemProcessInformation) failed: NTSTATUS(0x{:08x})",
+                    status.0 as u32
+                )));
+            }
+            break;
+        }
+
+        let valid_len = if returned_len > 0 && (returned_len as usize) <= buf.len() {
+            returned_len as usize
+        } else {
+            buf.len()
+        };
+
+        let buf_start = buf.as_ptr() as usize;
+        let buf_end = buf_start + valid_len;
+        let mut offset = 0usize;
+        let mut processes = Vec::with_capacity(128);
+
+        while offset.saturating_add(size_of::<SYSTEM_PROCESS_INFORMATION>()) <= valid_len {
+            // SAFETY: Bounds verified above; `SYSTEM_PROCESS_INFORMATION` starts at `offset`.
+            let entry_ptr = unsafe { buf.as_ptr().add(offset) }.cast::<SYSTEM_PROCESS_INFORMATION>();
+            // SAFETY: `read_unaligned` avoids alignment UB if `NextEntryOffset` isn't 8-byte aligned.
+            let entry = unsafe { entry_ptr.read_unaligned() };
+
+            let pid = entry.UniqueProcessId.0 as usize as u32;
+            // Windows `SYSTEM_PROCESS_INFORMATION` stores `CreateTime` (LARGE_INTEGER 100ns)
+            // at byte offset 32 (Reserved1[24..32]).
+            let raw_create_time = i64::from_le_bytes([
+                entry.Reserved1[24],
+                entry.Reserved1[25],
+                entry.Reserved1[26],
+                entry.Reserved1[27],
+                entry.Reserved1[28],
+                entry.Reserved1[29],
+                entry.Reserved1[30],
+                entry.Reserved1[31],
+            ]);
+            let creation_time_100ns = if raw_create_time > 0 {
+                raw_create_time as u64
+            } else {
+                0
+            };
+
+            let name = if pid == 0 {
+                "System Idle Process".to_string()
+            } else if !entry.ImageName.Buffer.is_null() && entry.ImageName.Length > 0 {
+                let ptr_addr = entry.ImageName.Buffer.0 as usize;
+                let byte_len = entry.ImageName.Length as usize;
+                if ptr_addr >= buf_start && ptr_addr.saturating_add(byte_len) <= buf_end {
+                    let units = byte_len / 2;
+                    // SAFETY: Verified `ImageName.Buffer` + `Length` lies strictly within `buf`.
+                    let slice = unsafe {
+                        std::slice::from_raw_parts(entry.ImageName.Buffer.0, units)
+                    };
+                    String::from_utf16_lossy(slice)
+                } else {
+                    String::new()
+                }
+            } else {
+                String::new()
+            };
+
+            processes.push(LiveProcessInfo {
+                pid,
+                creation_time_100ns,
+                name,
+                exe_path: None,
+            });
+
+            if entry.NextEntryOffset == 0 {
+                break;
+            }
+            let next_offset = offset.saturating_add(entry.NextEntryOffset as usize);
+            if next_offset <= offset {
+                break;
+            }
+            offset = next_offset;
+        }
+
+        Ok(processes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_passive_process_enum_finds_current_pid() {
+        let enumerator = WinProcessEnumerator;
+        let procs = enumerator
+            .list_processes()
+            .expect("passive process enumeration should succeed");
+        let my_pid = std::process::id();
+        let current = procs
+            .iter()
+            .find(|p| p.pid == my_pid)
+            .expect("current PID must be present in SystemProcessInformation");
+        assert!(
+            current.creation_time_100ns > 0,
+            "current process creation_time_100ns should be non-zero"
+        );
+        assert!(
+            !current.name.is_empty(),
+            "current process image name should not be empty"
+        );
+        assert!(
+            procs.iter().all(|p| p.exe_path.is_none()),
+            "passive enumeration must never call OpenProcess on processes"
+        );
+
+        // Verify SystemProcessInformation CreateTime offset matches GetProcessTimes for self.
+        let self_handle = unsafe { windows::Win32::System::Threading::GetCurrentProcess() };
+        let (expected_create_time, _) =
+            query_process_creation_and_name(self_handle).expect("GetProcessTimes on self");
+        assert_eq!(current.creation_time_100ns, expected_create_time);
+    }
+
+    #[test]
+    fn test_runtime_guard_refuses_critical_and_anticheat_processes() {
+        let mutator_err_vgc = suspend_process_impl(999_999, 1, "vgc.exe").unwrap_err();
+        assert!(matches!(mutator_err_vgc, WinMutateError::ProtectedProcess(_)));
+
+        let mutator_err_lsass = suspend_process_impl(999_999, 1, "lsass.exe").unwrap_err();
+        assert!(matches!(mutator_err_lsass, WinMutateError::ProtectedProcess(_)));
+
+        let mutator_err_self =
+            lower_process_priority_impl(std::process::id()).unwrap_err();
+        assert!(matches!(mutator_err_self, WinMutateError::ProtectedProcess(_)));
+    }
+}

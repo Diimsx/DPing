@@ -1,0 +1,575 @@
+use std::ffi::c_void;
+use std::io;
+use std::mem::size_of;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::time::{Duration, Instant};
+
+use windows::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, HANDLE, WIN32_ERROR};
+use windows::Win32::NetworkManagement::IpHelper::{
+    GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_INCLUDE_PREFIX, GetAdaptersAddresses,
+    IP_ADAPTER_ADDRESSES_LH,
+};
+use windows::Win32::NetworkManagement::Ndis::IF_OPER_STATUS;
+use windows::Win32::NetworkManagement::WiFi::{
+    WLAN_CONNECTION_ATTRIBUTES, WLAN_INTERFACE_INFO_LIST, WlanCloseHandle, WlanEnumInterfaces,
+    WlanFreeMemory, WlanOpenHandle, WlanQueryInterface, wlan_intf_opcode_channel_number,
+    wlan_intf_opcode_current_connection,
+};
+use windows::Win32::Networking::WinSock::{
+    AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_IN, SOCKADDR_IN6,
+};
+use windows::Win32::System::Registry::{
+    HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_DWORD, REG_SZ, REG_VALUE_TYPE, RegCloseKey,
+    RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW,
+};
+use windows::core::PCWSTR;
+
+use super::{AdapterAudit, AdapterAuditor, LinkType, read_wide_ptr, to_wide_null};
+
+const IF_TYPE_ETHERNET_CSMACD: u32 = 6;
+const IF_TYPE_IEEE80211: u32 = 71;
+const IF_OPER_STATUS_UP: IF_OPER_STATUS = IF_OPER_STATUS(1);
+const NET_ADAPTER_CLASS_KEY: &str =
+    r"SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}";
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct WinAdapterAuditor;
+
+struct OwnedWlanHandle(HANDLE);
+
+impl Drop for OwnedWlanHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() && !self.0.0.is_null() {
+            // SAFETY: Handle opened by `WlanOpenHandle`.
+            unsafe {
+                let _ = WlanCloseHandle(self.0, None);
+            }
+        }
+    }
+}
+
+struct WlanMemGuard(*const c_void);
+
+impl Drop for WlanMemGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: Pointer returned by `WlanEnumInterfaces` or `WlanQueryInterface`.
+            unsafe {
+                WlanFreeMemory(self.0);
+            }
+        }
+    }
+}
+
+struct OwnedRegKey(HKEY);
+
+impl Drop for OwnedRegKey {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() && !self.0.0.is_null() {
+            // SAFETY: Handle opened by `RegOpenKeyExW`.
+            unsafe {
+                let _ = RegCloseKey(self.0);
+            }
+        }
+    }
+}
+
+fn format_guid_braced(guid: &windows::core::GUID) -> String {
+    format!(
+        "{{{:08X}-{:04X}-{:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}}}",
+        guid.data1,
+        guid.data2,
+        guid.data3,
+        guid.data4[0],
+        guid.data4[1],
+        guid.data4[2],
+        guid.data4[3],
+        guid.data4[4],
+        guid.data4[5],
+        guid.data4[6],
+        guid.data4[7],
+    )
+}
+
+unsafe fn read_pstr(ptr: windows::core::PSTR) -> String {
+    if ptr.0.is_null() {
+        return String::new();
+    }
+    // SAFETY: Caller guarantees `ptr` points to a NUL-terminated C string from Win32 API.
+    unsafe { std::ffi::CStr::from_ptr(ptr.0.cast()) }
+        .to_string_lossy()
+        .into_owned()
+}
+
+unsafe fn sockaddr_to_ip(sa: *const windows::Win32::Networking::WinSock::SOCKADDR, len: i32) -> Option<IpAddr> {
+    if sa.is_null() || len < 4 {
+        return None;
+    }
+    // SAFETY: `sa` has at least 4 readable bytes (`sa_family`).
+    let family = unsafe { (*sa).sa_family };
+    if family == AF_INET && len as usize >= size_of::<SOCKADDR_IN>() {
+        // SAFETY: `len` verified >= `size_of::<SOCKADDR_IN>()`.
+        let sa_in = unsafe { &*(sa.cast::<SOCKADDR_IN>()) };
+        let addr = unsafe { sa_in.sin_addr.S_un.S_addr };
+        Some(IpAddr::V4(Ipv4Addr::from(addr.to_ne_bytes())))
+    } else if family == AF_INET6 && len as usize >= size_of::<SOCKADDR_IN6>() {
+        // SAFETY: `len` verified >= `size_of::<SOCKADDR_IN6>()`.
+        let sa_in6 = unsafe { &*(sa.cast::<SOCKADDR_IN6>()) };
+        let bytes = unsafe { sa_in6.sin6_addr.u.Byte };
+        Some(IpAddr::V6(Ipv6Addr::from(bytes)))
+    } else {
+        None
+    }
+}
+
+fn channel_to_band_ghz(channel: u32) -> Option<f32> {
+    match channel {
+        1..=14 => Some(2.4),
+        32..=177 => Some(5.0),
+        178..=255 => Some(6.0),
+        _ => None,
+    }
+}
+
+fn query_wifi_radio(adapter_guid_str: &str) -> (Option<f32>, Option<u32>) {
+    let mut negotiated_version = 0u32;
+    let mut client = HANDLE::default();
+    // SAFETY: Standard WlanOpenHandle call.
+    let err = unsafe { WlanOpenHandle(2, None, &mut negotiated_version, &mut client) };
+    if err != 0 {
+        return (None, None);
+    }
+    let client_guard = OwnedWlanHandle(client);
+
+    let mut list_ptr: *mut WLAN_INTERFACE_INFO_LIST = std::ptr::null_mut();
+    // SAFETY: `client_guard.0` is an open WLAN handle.
+    let enum_err = unsafe { WlanEnumInterfaces(client_guard.0, None, &mut list_ptr) };
+    if enum_err != 0 || list_ptr.is_null() {
+        return (None, None);
+    }
+    let _list_guard = WlanMemGuard(list_ptr.cast());
+
+    // SAFETY: `list_ptr` is valid; `dwNumberOfItems` bounds the flexible array.
+    let count = unsafe { (*list_ptr).dwNumberOfItems as usize };
+    let infos_ptr = unsafe { (*list_ptr).InterfaceInfo.as_ptr() };
+
+    for idx in 0..count {
+        // SAFETY: `idx < count` within the `WlanEnumInterfaces` allocation.
+        let info = unsafe { infos_ptr.add(idx).read_unaligned() };
+        let iface_guid_str = format_guid_braced(&info.InterfaceGuid);
+        if !iface_guid_str.eq_ignore_ascii_case(adapter_guid_str) {
+            continue;
+        }
+
+        let mut signal_percent = None;
+        let mut conn_size = 0u32;
+        let mut conn_ptr: *mut c_void = std::ptr::null_mut();
+        // SAFETY: Querying current WLAN connection attributes for matched interface GUID.
+        let q_err = unsafe {
+            WlanQueryInterface(
+                client_guard.0,
+                &info.InterfaceGuid,
+                wlan_intf_opcode_current_connection,
+                None,
+                &mut conn_size,
+                &mut conn_ptr,
+                None,
+            )
+        };
+        if q_err == 0 && !conn_ptr.is_null() && conn_size as usize >= size_of::<WLAN_CONNECTION_ATTRIBUTES>() {
+            let _conn_guard = WlanMemGuard(conn_ptr);
+            // SAFETY: `conn_size` verified >= `size_of::<WLAN_CONNECTION_ATTRIBUTES>()`.
+            let attrs = unsafe { &*(conn_ptr.cast::<WLAN_CONNECTION_ATTRIBUTES>()) };
+            signal_percent = Some(attrs.wlanAssociationAttributes.wlanSignalQuality);
+        }
+
+        let mut band_ghz = None;
+        let mut ch_size = 0u32;
+        let mut ch_ptr: *mut c_void = std::ptr::null_mut();
+        // SAFETY: Querying current WLAN channel number for matched interface GUID.
+        let ch_err = unsafe {
+            WlanQueryInterface(
+                client_guard.0,
+                &info.InterfaceGuid,
+                wlan_intf_opcode_channel_number,
+                None,
+                &mut ch_size,
+                &mut ch_ptr,
+                None,
+            )
+        };
+        if ch_err == 0 && !ch_ptr.is_null() && ch_size as usize >= size_of::<u32>() {
+            let _ch_guard = WlanMemGuard(ch_ptr);
+            // SAFETY: `ch_size` verified >= 4 bytes.
+            let channel = unsafe { *(ch_ptr.cast::<u32>()) };
+            band_ghz = channel_to_band_ghz(channel);
+        }
+
+        return (band_ghz, signal_percent);
+    }
+
+    (None, None)
+}
+
+fn reg_query_string(hkey: HKEY, name: &str) -> Option<String> {
+    let w_name = to_wide_null(name);
+    let mut reg_type = REG_VALUE_TYPE::default();
+    let mut byte_len = 0u32;
+    // SAFETY: Query required size for registry string value.
+    let res = unsafe {
+        RegQueryValueExW(
+            hkey,
+            PCWSTR(w_name.as_ptr()),
+            None,
+            Some(&mut reg_type),
+            None,
+            Some(&mut byte_len),
+        )
+    };
+    if res != WIN32_ERROR(0) || reg_type != REG_SZ || byte_len < 2 || byte_len > 4096 {
+        return None;
+    }
+
+    let mut buf = vec![0u16; (byte_len as usize).div_ceil(2)];
+    let mut actual_len = (buf.len() * 2) as u32;
+    // SAFETY: `buf` is writable for `actual_len` bytes.
+    let res2 = unsafe {
+        RegQueryValueExW(
+            hkey,
+            PCWSTR(w_name.as_ptr()),
+            None,
+            Some(&mut reg_type),
+            Some(buf.as_mut_ptr().cast::<u8>()),
+            Some(&mut actual_len),
+        )
+    };
+    if res2 != WIN32_ERROR(0) {
+        return None;
+    }
+    let units = ((actual_len as usize) / 2).min(buf.len());
+    let end = buf[..units].iter().position(|&c| c == 0).unwrap_or(units);
+    Some(String::from_utf16_lossy(&buf[..end]))
+}
+
+fn reg_query_dword(hkey: HKEY, name: &str) -> Option<u32> {
+    let w_name = to_wide_null(name);
+    let mut reg_type = REG_VALUE_TYPE::default();
+    let mut val = 0u32;
+    let mut byte_len = size_of::<u32>() as u32;
+    // SAFETY: `val` is a 4-byte `u32` buffer.
+    let res = unsafe {
+        RegQueryValueExW(
+            hkey,
+            PCWSTR(w_name.as_ptr()),
+            None,
+            Some(&mut reg_type),
+            Some((&raw mut val).cast::<u8>()),
+            Some(&mut byte_len),
+        )
+    };
+    if res == WIN32_ERROR(0) && reg_type == REG_DWORD && byte_len == size_of::<u32>() as u32 {
+        Some(val)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn find_adapter_class_subkey(adapter_guid: &str) -> Option<String> {
+    let class_w = to_wide_null(NET_ADAPTER_CLASS_KEY);
+    let mut class_key = HKEY::default();
+    // SAFETY: Opening HKLM network class key read-only.
+    if unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(class_w.as_ptr()),
+            Some(0),
+            KEY_READ,
+            &mut class_key,
+        )
+    } != WIN32_ERROR(0)
+    {
+        return None;
+    }
+    let class_guard = OwnedRegKey(class_key);
+
+    let mut idx = 0u32;
+    loop {
+        let mut name_buf = [0u16; 64];
+        let mut name_len = name_buf.len() as u32;
+        // SAFETY: Enumerating subkeys of the network adapter class key.
+        let err = unsafe {
+            RegEnumKeyExW(
+                class_guard.0,
+                idx,
+                Some(windows::core::PWSTR(name_buf.as_mut_ptr())),
+                &mut name_len,
+                None,
+                None,
+                None,
+                None,
+            )
+        };
+        if err != WIN32_ERROR(0) {
+            break;
+        }
+        idx += 1;
+
+        let sub_name = String::from_utf16_lossy(&name_buf[..(name_len as usize).min(name_buf.len())]);
+        let full_sub = format!("{NET_ADAPTER_CLASS_KEY}\\{sub_name}");
+        let sub_w = to_wide_null(&full_sub);
+        let mut sub_key = HKEY::default();
+        // SAFETY: Opening subkey read-only to check `NetCfgInstanceId`.
+        if unsafe {
+            RegOpenKeyExW(
+                HKEY_LOCAL_MACHINE,
+                PCWSTR(sub_w.as_ptr()),
+                Some(0),
+                KEY_READ,
+                &mut sub_key,
+            )
+        } != WIN32_ERROR(0)
+        {
+            continue;
+        }
+        let sub_guard = OwnedRegKey(sub_key);
+        if let Some(cfg_id) = reg_query_string(sub_guard.0, "NetCfgInstanceId") {
+            if cfg_id.eq_ignore_ascii_case(adapter_guid) {
+                return Some(full_sub);
+            }
+        }
+    }
+    None
+}
+
+fn query_power_saving_enabled(adapter_guid: &str) -> Option<bool> {
+    let sub_path = find_adapter_class_subkey(adapter_guid)?;
+    let sub_w = to_wide_null(&sub_path);
+    let mut sub_key = HKEY::default();
+    // SAFETY: Opening matched adapter class registry subkey read-only.
+    if unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(sub_w.as_ptr()),
+            Some(0),
+            KEY_READ,
+            &mut sub_key,
+        )
+    } != WIN32_ERROR(0)
+    {
+        return None;
+    }
+    let sub_guard = OwnedRegKey(sub_key);
+
+    if let Some(eee) = reg_query_string(sub_guard.0, "*EEE") {
+        if eee.trim() == "1" {
+            return Some(true);
+        }
+    }
+    if let Some(psm) = reg_query_string(sub_guard.0, "PowerSavingMode") {
+        if psm.trim() == "1" {
+            return Some(true);
+        }
+    }
+    if let Some(pnp) = reg_query_dword(sub_guard.0, "PnPCapabilities") {
+        // Bit 4 (0x10) + Bit 3 (0x08) = 0x18 indicates "Allow the computer to turn off this device"
+        // is disabled in Windows power management.
+        return Some((pnp & 0x18) != 0x18);
+    }
+
+    None
+}
+
+fn build_dns_query_packet() -> [u8; 33] {
+    // Minimal DNS query for `one.one.one.one` (Type A, Class IN), RD=1.
+    [
+        0x12, 0x34, // Transaction ID
+        0x01, 0x00, // Standard query, recursion desired
+        0x00, 0x01, // QDCOUNT = 1
+        0x00, 0x00, // ANCOUNT = 0
+        0x00, 0x00, // NSCOUNT = 0
+        0x00, 0x00, // ARCOUNT = 0
+        0x03, b'o', b'n', b'e', // "one"
+        0x03, b'o', b'n', b'e', // "one"
+        0x03, b'o', b'n', b'e', // "one"
+        0x03, b'o', b'n', b'e', // "one"
+        0x00,       // root label
+        0x00, 0x01, // QTYPE = A
+        0x00, 0x01, // QCLASS = IN
+    ]
+}
+
+fn probe_single_dns_udp(server: IpAddr) -> Option<f32> {
+    let bind_addr: SocketAddr = match server {
+        IpAddr::V4(_) => "0.0.0.0:0".parse().ok()?,
+        IpAddr::V6(_) => "[::]:0".parse().ok()?,
+    };
+    let sock = UdpSocket::bind(bind_addr).ok()?;
+    sock.set_read_timeout(Some(Duration::from_millis(800))).ok()?;
+    sock.set_write_timeout(Some(Duration::from_millis(800))).ok()?;
+
+    let query = build_dns_query_packet();
+    let started = Instant::now();
+    sock.send_to(&query, SocketAddr::new(server, 53)).ok()?;
+
+    let mut resp = [0u8; 512];
+    let (len, _) = sock.recv_from(&mut resp).ok()?;
+    if len >= 12 && resp[0] == 0x12 && resp[1] == 0x34 {
+        Some(started.elapsed().as_secs_f32() * 1000.0)
+    } else {
+        None
+    }
+}
+
+impl AdapterAuditor for WinAdapterAuditor {
+    fn audit_active_adapter(&self, if_index: u32) -> io::Result<AdapterAudit> {
+        let flags = GAA_FLAG_INCLUDE_PREFIX | GAA_FLAG_INCLUDE_GATEWAYS;
+        let mut size: u32 = 16 * 1024;
+        let mut buf: Vec<u64> = Vec::new();
+
+        loop {
+            buf.resize(size.div_ceil(size_of::<u64>() as u32) as usize, 0);
+            let mut actual_size = (buf.len() * size_of::<u64>()) as u32;
+            // SAFETY: `buf` is 8-byte aligned and writable for `actual_size` bytes.
+            let err = unsafe {
+                GetAdaptersAddresses(
+                    AF_UNSPEC.0 as u32,
+                    flags,
+                    None,
+                    Some(buf.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>()),
+                    &mut actual_size,
+                )
+            };
+            if err == ERROR_BUFFER_OVERFLOW.0 {
+                size = actual_size.max(size.saturating_mul(2));
+                if size > 8 * 1024 * 1024 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::OutOfMemory,
+                        "GetAdaptersAddresses buffer exceeded limit",
+                    ));
+                }
+                continue;
+            }
+            if err != 0 {
+                return Err(io::Error::from_raw_os_error(err as i32));
+            }
+            break;
+        }
+
+        let mut cur: *const IP_ADAPTER_ADDRESSES_LH = buf.as_ptr().cast();
+        let mut fallback_up: Option<*const IP_ADAPTER_ADDRESSES_LH> = None;
+        let mut matched: Option<*const IP_ADAPTER_ADDRESSES_LH> = None;
+
+        while !cur.is_null() {
+            // SAFETY: `cur` walks the linked list allocated inside `buf` by `GetAdaptersAddresses`.
+            let adapter = unsafe { &*cur };
+            let v4_idx = unsafe { adapter.Anonymous1.Anonymous.IfIndex };
+            if v4_idx == if_index || adapter.Ipv6IfIndex == if_index {
+                matched = Some(cur);
+                break;
+            }
+            if fallback_up.is_none()
+                && adapter.OperStatus == IF_OPER_STATUS_UP
+                && (adapter.IfType == IF_TYPE_ETHERNET_CSMACD || adapter.IfType == IF_TYPE_IEEE80211)
+            {
+                fallback_up = Some(cur);
+            }
+            cur = adapter.Next;
+        }
+
+        let target_ptr = matched.or(fallback_up).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("network adapter with if_index {if_index} not found"),
+            )
+        })?;
+
+        // SAFETY: `target_ptr` points to a valid `IP_ADAPTER_ADDRESSES_LH` inside `buf`.
+        let adapter = unsafe { &*target_ptr };
+        let interface_name = unsafe { read_wide_ptr(adapter.FriendlyName.0, 260) };
+        let adapter_guid = unsafe { read_pstr(adapter.AdapterName) };
+
+        let link_type = match adapter.IfType {
+            IF_TYPE_IEEE80211 => LinkType::WiFi,
+            IF_TYPE_ETHERNET_CSMACD => LinkType::Ethernet,
+            _ => LinkType::Unknown,
+        };
+
+        let link_speed_mbps = if adapter.TransmitLinkSpeed == u64::MAX {
+            0
+        } else {
+            adapter.TransmitLinkSpeed / 1_000_000
+        };
+
+        let mut dns_servers = Vec::new();
+        let mut dns_ips = Vec::new();
+        let mut dns_cur = adapter.FirstDnsServerAddress;
+        while !dns_cur.is_null() {
+            // SAFETY: `FirstDnsServerAddress` linked list lives inside `buf`.
+            let dns_node = unsafe { &*dns_cur };
+            if let Some(ip) = unsafe {
+                sockaddr_to_ip(
+                    dns_node.Address.lpSockaddr,
+                    dns_node.Address.iSockaddrLength,
+                )
+            } {
+                dns_servers.push(ip.to_string());
+                dns_ips.push(ip);
+            }
+            dns_cur = dns_node.Next;
+        }
+
+        let (wifi_band_ghz, signal_percent) = if link_type == LinkType::WiFi {
+            query_wifi_radio(&adapter_guid)
+        } else {
+            (None, None)
+        };
+
+        let power_saving_enabled = query_power_saving_enabled(&adapter_guid);
+
+        let probe_target = dns_ips
+            .iter()
+            .copied()
+            .find(|ip| ip.is_ipv4())
+            .unwrap_or(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)));
+        let dns_probe_ms = probe_single_dns_udp(probe_target);
+
+        Ok(AdapterAudit {
+            interface_name,
+            link_type,
+            wifi_band_ghz,
+            signal_percent,
+            link_speed_mbps,
+            power_saving_enabled,
+            dns_servers,
+            dns_probe_ms,
+        })
+    }
+
+    fn benchmark_dns(&self, candidates: &[IpAddr]) -> Vec<(IpAddr, Option<f32>)> {
+        candidates
+            .iter()
+            .copied()
+            .map(|ip| (ip, probe_single_dns_udp(ip)))
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::win::{NetworkProber, WinNetworkProber};
+
+    #[test]
+    fn test_passive_adapter_audit_reads_active_interface() {
+        let prober = WinNetworkProber;
+        let if_index = prober
+            .best_interface_for("1.1.1.1".parse().unwrap())
+            .expect("best_interface_for should return active interface");
+        let auditor = WinAdapterAuditor;
+        let audit = auditor
+            .audit_active_adapter(if_index)
+            .expect("audit_active_adapter should succeed read-only");
+        assert!(!audit.interface_name.is_empty());
+        assert!(auditor.benchmark_dns(&[]).is_empty());
+    }
+}
