@@ -1,0 +1,9 @@
+# DPing Target & Git Ignores
+/target/
+/.worktrees/
+/.superpowers/
+*.rs.bk
+*.pdb
+*.log
+*.corrupt
+/data/
