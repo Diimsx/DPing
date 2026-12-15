@@ -104,8 +104,11 @@ fn scrub_users_path_prefixes(text: &str) -> String {
 
     while i < bytes.len() {
         let rest_lower = text[i..].to_ascii_lowercase();
-        let prefix_len = if rest_lower.starts_with("\\users\\") || rest_lower.starts_with("/users/")
-        {
+        let prefix_len = if rest_lower.starts_with("\\\\users\\\\") {
+            Some(9)
+        } else if rest_lower.starts_with("\\users\\\\") {
+            Some(8)
+        } else if rest_lower.starts_with("\\users\\") || rest_lower.starts_with("/users/") {
             Some(7)
         } else {
             None
@@ -115,11 +118,39 @@ fn scrub_users_path_prefixes(text: &str) -> String {
             out.push_str(&text[i..i + plen]);
             i += plen;
             let seg_start = i;
-            while i < bytes.len()
-                && !matches!(bytes[i], b'\\' | b'/' | b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\'')
-            {
-                i += 1;
+
+            // If a closing path separator appears before a line break, quote, or new path/URI delimiter,
+            // treat the entire directory segment (including spaces in multi-word usernames) as the username.
+            let mut look = i;
+            let mut closing_sep = None;
+            while look < bytes.len() {
+                let b = bytes[look];
+                if b == b'\\' || b == b'/' {
+                    closing_sep = Some(look);
+                    break;
+                }
+                if matches!(
+                    b,
+                    b'\r' | b'\n' | b'"' | b'\'' | b':' | b';' | b',' | b'=' | b'(' | b')' | b'[' | b']'
+                ) {
+                    break;
+                }
+                look += 1;
             }
+
+            if let Some(sep_idx) = closing_sep {
+                i = sep_idx;
+            } else {
+                while i < bytes.len()
+                    && !matches!(
+                        bytes[i],
+                        b'\\' | b'/' | b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\''
+                    )
+                {
+                    i += 1;
+                }
+            }
+
             if i > seg_start {
                 out.push_str("<USER>");
             }
@@ -182,14 +213,15 @@ fn scrub_public_ipv4(text: &str) -> String {
         let prev_ok = i == 0 || (!bytes[i - 1].is_ascii_digit() && bytes[i - 1] != b'.');
         if prev_ok && bytes[i].is_ascii_digit() {
             let mut j = i;
-            let mut dot_count = 0usize;
             while j < bytes.len() && (bytes[j].is_ascii_digit() || bytes[j] == b'.') {
-                if bytes[j] == b'.' {
-                    dot_count += 1;
-                }
                 j += 1;
             }
-            let next_ok = j == bytes.len() || (!bytes[j].is_ascii_digit() && bytes[j] != b'.');
+            // Trim trailing sentence/punctuation dots (e.g. "203.0.113.45.")
+            while j > i && bytes[j - 1] == b'.' {
+                j -= 1;
+            }
+            let dot_count = bytes[i..j].iter().filter(|&&b| b == b'.').count();
+            let next_ok = j == bytes.len() || !bytes[j].is_ascii_digit();
             if dot_count == 3 && next_ok {
                 if let Ok(ip) = Ipv4Addr::from_str(&text[i..j]) {
                     if is_safe_ipv4(ip) {
@@ -265,6 +297,30 @@ fn scrub_non_loopback_ipv6(text: &str) -> String {
                     i = end_with_zone;
                     continue;
                 }
+
+                // Fallback for unbracketed IPv6:port (e.g. 2001:db8::1:27015)
+                if end_with_zone == j && colon_count >= 3 {
+                    if let Some(rel_colon) = text[i..j].rfind(':') {
+                        let last_colon = i + rel_colon;
+                        let port_slice = &bytes[last_colon + 1..j];
+                        if last_colon > i + 1
+                            && bytes[last_colon - 1] != b':'
+                            && !port_slice.is_empty()
+                            && port_slice.len() <= 5
+                            && port_slice.iter().all(|b| b.is_ascii_digit())
+                        {
+                            if let Ok(ip) = Ipv6Addr::from_str(&text[i..last_colon]) {
+                                if ip.is_loopback() {
+                                    out.push_str(&text[i..last_colon]);
+                                } else {
+                                    out.push_str("<IPv6_REDACTED>");
+                                }
+                                i = last_colon;
+                                continue;
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -277,7 +333,7 @@ fn scrub_non_loopback_ipv6(text: &str) -> String {
 
 /// Scrubs all PII patterns and explicit tokens from an arbitrary string.
 pub fn scrub_text(input: &str, pii: &PiiContext) -> String {
-    let mut result = scrub_users_path_prefixes(input);
+    let mut result = input.to_string();
 
     // Collect explicit tokens longest-first to avoid partial replacements leaving PII fragments.
     let mut exact_tokens: Vec<(&str, &str)> = Vec::new();
@@ -308,6 +364,7 @@ pub fn scrub_text(input: &str, pii: &PiiContext) -> String {
         result = replace_case_insensitive(&result, needle, replacement);
     }
 
+    result = scrub_users_path_prefixes(&result);
     result = scrub_mac_patterns(&result);
     result = scrub_non_loopback_ipv6(&result);
     result = scrub_public_ipv4(&result);
@@ -474,5 +531,73 @@ mod tests {
         assert!(scrubbed.contains("::1"));
         assert!(scrubbed.contains("100.64.12.9"));
         assert!(scrubbed.contains("Game.exe"));
+    }
+
+    #[test]
+    fn test_pii_scrubs_public_ipv4_with_trailing_period_and_preserves_punctuation() {
+        let pii = PiiContext::default();
+        let raw = RawDiagnosticContext {
+            diagnosis_summary: "Connected from 203.0.113.45.".to_string(),
+            raw_logs: vec![
+                "Gateway 192.168.1.1. Peer 198.51.100.77..".to_string(),
+            ],
+            ..RawDiagnosticContext::default()
+        };
+
+        let bundle = sanitize_diagnostic_bundle(&raw, &pii);
+        assert!(!bundle.diagnosis_summary.contains("203.0.113.45"));
+        assert_eq!(bundle.diagnosis_summary, "Connected from 203.0.x.x.");
+        assert!(!bundle.sanitized_logs[0].contains("198.51.100.77"));
+        assert_eq!(bundle.sanitized_logs[0], "Gateway 192.168.1.1. Peer 198.51.x.x..");
+    }
+
+    #[test]
+    fn test_pii_scrubs_multiword_username_and_json_escaped_user_paths() {
+        let pii = PiiContext {
+            local_username: "Budi Santoso".to_string(),
+            ..PiiContext::default()
+        };
+        let raw = RawDiagnosticContext {
+            game_exe_path: Some(r"C:\Users\Budi Santoso\Games\MyGame.exe".to_string()),
+            diagnosis_summary: r"Unlisted C:\Users\Maria Clara\Games\MyGame.exe and C:\Users\Budi Santoso\AppData".to_string(),
+            raw_logs: vec![
+                r#"{"exe":"C:\\Users\\Andi\\AppData\\Local\\tool.exe","alt":"C:\\Users\\Budi Santoso\\bin\\app.exe"}"#.to_string(),
+            ],
+            ..RawDiagnosticContext::default()
+        };
+
+        let bundle = sanitize_diagnostic_bundle(&raw, &pii);
+        let serialized = serde_json::to_string(&bundle).expect("serialize");
+        let lower = serialized.to_ascii_lowercase();
+
+        for leaked in ["budi", "santoso", "maria", "clara", "andi"] {
+            assert!(
+                !lower.contains(leaked),
+                "leaked username token '{leaked}' in: {serialized}"
+            );
+        }
+        assert!(serialized.contains("MyGame.exe"));
+        assert!(serialized.contains("tool.exe"));
+    }
+
+    #[test]
+    fn test_pii_scrubs_unbracketed_and_bracketed_ipv6_with_5_digit_port() {
+        let pii = PiiContext::default();
+        let raw = RawDiagnosticContext {
+            traffic_direction: "2001:db8::1:27015 -> [2001:db8:85a3::1]:27015".to_string(),
+            raw_logs: vec![
+                "loopback ::1:27015 and remote 2001:db8::abcd:65535".to_string(),
+            ],
+            ..RawDiagnosticContext::default()
+        };
+
+        let bundle = sanitize_diagnostic_bundle(&raw, &pii);
+        assert!(!bundle.traffic_direction.contains("2001:db8::1"));
+        assert!(!bundle.traffic_direction.contains("2001:db8:85a3::1"));
+        assert!(bundle.traffic_direction.contains(":27015"));
+        assert_eq!(bundle.traffic_direction, "<IPv6_REDACTED>:27015 -> [<IPv6_REDACTED>]:27015");
+        assert!(!bundle.sanitized_logs[0].contains("2001:db8::abcd"));
+        assert!(bundle.sanitized_logs[0].contains("::1:27015"));
+        assert!(bundle.sanitized_logs[0].contains("<IPv6_REDACTED>:65535"));
     }
 }
