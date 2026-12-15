@@ -111,6 +111,7 @@ pub struct TickDecision {
 /// Outcome of the 5–10 second post-remediation observation window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RemediationOutcome {
+    Observing,
     Recovered,
     PersistsNeedsEscalation,
 }
@@ -159,10 +160,23 @@ impl AnalyzerStateMachine {
         &self.last_verdict
     }
 
-    /// Records the timestamp at which local remediation actions were applied.
+    /// Returns whether a post-remediation observation window is currently active.
+    pub fn remediation_active(&self) -> bool {
+        self.remediation_active
+    }
+
+    /// Returns the timestamp (in milliseconds) at which the active remediation started, if any.
+    pub fn remediation_started_ms(&self) -> Option<u64> {
+        self.remediation_started_ms
+    }
+
+    /// Records the timestamp at which local remediation actions were applied
+    /// if an observation window is not already active.
     pub fn notify_remediation_applied(&mut self, timestamp_ms: u64) {
-        self.remediation_active = true;
-        self.remediation_started_ms = Some(timestamp_ms);
+        if !self.remediation_active {
+            self.remediation_active = true;
+            self.remediation_started_ms = Some(timestamp_ms);
+        }
     }
 
     /// Runs the 4-step diagnostic pipeline on a single probe sample, process list, and adapter audit.
@@ -327,7 +341,11 @@ impl AnalyzerStateMachine {
         post_samples: &[ProbeSample],
     ) -> RemediationOutcome {
         if post_samples.is_empty() {
+            if self.remediation_active {
+                return RemediationOutcome::Observing;
+            }
             self.remediation_active = false;
+            self.remediation_started_ms = None;
             self.last_verdict = DiagnosisVerdict::Healthy;
             return RemediationOutcome::Recovered;
         }
@@ -344,8 +362,11 @@ impl AnalyzerStateMachine {
             .unwrap_or(post_span_ms);
 
         let window_elapsed = since_remediation_ms >= REMEDIATION_EVAL_MIN_MS
-            || post_span_ms >= REMEDIATION_EVAL_MIN_MS
-            || post_samples.len() >= 5;
+            || post_span_ms >= REMEDIATION_EVAL_MIN_MS;
+
+        if !window_elapsed {
+            return RemediationOutcome::Observing;
+        }
 
         let persistent_spike_count = post_samples
             .iter()
@@ -358,7 +379,7 @@ impl AnalyzerStateMachine {
 
         let majority_elevated = persistent_spike_count * 2 >= post_samples.len();
 
-        if window_elapsed && majority_elevated {
+        if majority_elevated {
             let gw_elevated = post_samples
                 .iter()
                 .filter(|s| {
@@ -377,11 +398,13 @@ impl AnalyzerStateMachine {
             };
 
             self.remediation_active = false;
+            self.remediation_started_ms = None;
             self.escalated_signature = Some(signature.clone());
             self.last_verdict = DiagnosisVerdict::UnknownRecurringIssue { signature };
             RemediationOutcome::PersistsNeedsEscalation
         } else {
             self.remediation_active = false;
+            self.remediation_started_ms = None;
             self.escalated_signature = None;
             self.last_verdict = DiagnosisVerdict::Healthy;
             RemediationOutcome::Recovered
@@ -856,6 +879,188 @@ mod tests {
             .collect();
         let outcome = sm.evaluate_remediation_outcome(&recovered_samples);
         assert_eq!(outcome, RemediationOutcome::Recovered);
+        assert!(!sm.remediation_active());
+        assert_eq!(sm.remediation_started_ms(), None);
         assert_eq!(sm.current_verdict(), &DiagnosisVerdict::Healthy);
+    }
+
+    #[test]
+    fn test_sub_5s_spiked_window_returns_observing_without_clearing_state() {
+        let mut sm = AnalyzerStateMachine::new();
+        let cfg = AppConfig::default();
+        let audit = healthy_ethernet_audit();
+
+        for i in 0..3 {
+            sm.evaluate_tick(
+                &make_sample(i * 1000, 2.0, 8.0, 20.0, 22.0),
+                &[],
+                &audit,
+                &cfg,
+                None,
+            );
+        }
+
+        let hog = vec![ProcessBandwidth {
+            pid: 6101,
+            name: "OneDrive.exe".to_string(),
+            tx_bytes_per_sec: 2 * 1024 * 1024,
+            rx_bytes_per_sec: 0,
+        }];
+        let first_spike = sm.evaluate_tick(
+            &make_sample(3000, 45.0, 50.0, 75.0, 120.0),
+            &hog,
+            &audit,
+            &cfg,
+            None,
+        );
+        assert!(matches!(
+            first_spike.verdict,
+            DiagnosisVerdict::LocalProcessCongestion { .. }
+        ));
+        assert!(sm.remediation_active());
+        assert_eq!(sm.remediation_started_ms(), Some(3000));
+
+        // Empty post_samples while observing must stay Observing and keep active state.
+        assert_eq!(
+            sm.evaluate_remediation_outcome(&[]),
+            RemediationOutcome::Observing
+        );
+        assert!(sm.remediation_active());
+        assert_eq!(sm.remediation_started_ms(), Some(3000));
+        assert!(matches!(
+            sm.current_verdict(),
+            DiagnosisVerdict::LocalProcessCongestion { .. }
+        ));
+
+        // Sub-5s spiked window (< 5 samples) must return Observing, NOT Recovered/Healthy.
+        let short_spiked = vec![
+            make_sample(3500, 3.0, 10.0, 25.0, 80.0),
+            make_sample(4500, 3.0, 10.0, 25.0, 82.0),
+        ];
+        assert_eq!(
+            sm.evaluate_remediation_outcome(&short_spiked),
+            RemediationOutcome::Observing
+        );
+        assert!(sm.remediation_active());
+        assert_eq!(sm.remediation_started_ms(), Some(3000));
+        assert!(matches!(
+            sm.current_verdict(),
+            DiagnosisVerdict::LocalProcessCongestion { .. }
+        ));
+
+        // Dense 5-sample burst within 1s must NOT bypass the 5s window via sample count.
+        let dense_burst: Vec<ProbeSample> = (0..5)
+            .map(|idx| make_sample(3200 + idx * 200, 3.0, 10.0, 25.0, 85.0))
+            .collect();
+        assert_eq!(
+            sm.evaluate_remediation_outcome(&dense_burst),
+            RemediationOutcome::Observing
+        );
+        assert!(sm.remediation_active());
+        assert_eq!(sm.remediation_started_ms(), Some(3000));
+
+        // Once >= 5000 ms have elapsed with persistent spike, it escalates and clears timer.
+        let matured_spike = vec![make_sample(8000, 3.0, 10.0, 25.0, 85.0)];
+        assert_eq!(
+            sm.evaluate_remediation_outcome(&matured_spike),
+            RemediationOutcome::PersistsNeedsEscalation
+        );
+        assert!(!sm.remediation_active());
+        assert_eq!(sm.remediation_started_ms(), None);
+        assert!(matches!(
+            sm.current_verdict(),
+            DiagnosisVerdict::UnknownRecurringIssue { .. }
+        ));
+    }
+
+    #[test]
+    fn test_consecutive_spike_ticks_preserve_original_remediation_started_ms() {
+        let mut sm = AnalyzerStateMachine::new();
+        let cfg = AppConfig::default();
+        let audit = healthy_ethernet_audit();
+
+        for i in 0..3 {
+            sm.evaluate_tick(
+                &make_sample(i * 1000, 2.0, 8.0, 20.0, 22.0),
+                &[],
+                &audit,
+                &cfg,
+                None,
+            );
+        }
+
+        let quiet_pc = vec![ProcessBandwidth {
+            pid: 7101,
+            name: "chrome.exe".to_string(),
+            tx_bytes_per_sec: 4 * 1024,
+            rx_bytes_per_sec: 8 * 1024,
+        }];
+
+        // Initial spike at t=3000 starts the remediation observation timer.
+        let d1 = sm.evaluate_tick(
+            &make_sample(3000, 85.0, 90.0, 105.0, 118.0),
+            &quiet_pc,
+            &audit,
+            &cfg,
+            None,
+        );
+        assert!(matches!(
+            d1.verdict,
+            DiagnosisVerdict::LocalBufferbloatOrWifi { .. }
+        ));
+        assert_eq!(sm.remediation_started_ms(), Some(3000));
+
+        // Subsequent consecutive spike ticks at t=4000, 5000, 6000 must NOT overwrite t=3000.
+        for ts in [4000, 5000, 6000] {
+            let d = sm.evaluate_tick(
+                &make_sample(ts, 88.0, 92.0, 108.0, 122.0),
+                &quiet_pc,
+                &audit,
+                &cfg,
+                None,
+            );
+            assert!(matches!(
+                d.verdict,
+                DiagnosisVerdict::LocalBufferbloatOrWifi { .. }
+            ));
+            assert_eq!(sm.remediation_started_ms(), Some(3000));
+        }
+
+        // At t=7000 (4s since t=3000), still observing.
+        assert_eq!(
+            sm.evaluate_remediation_outcome(&[make_sample(7000, 3.0, 10.0, 25.0, 75.0)]),
+            RemediationOutcome::Observing
+        );
+        assert_eq!(sm.remediation_started_ms(), Some(3000));
+
+        // At t=8000 (5s since original t=3000), escalates cleanly.
+        assert_eq!(
+            sm.evaluate_remediation_outcome(&[make_sample(8000, 3.0, 10.0, 25.0, 75.0)]),
+            RemediationOutcome::PersistsNeedsEscalation
+        );
+        assert!(!sm.remediation_active());
+        assert_eq!(sm.remediation_started_ms(), None);
+
+        // Consecutive LocalProcessCongestion ticks also preserve their first start timestamp.
+        let hog = vec![ProcessBandwidth {
+            pid: 7102,
+            name: "OneDrive.exe".to_string(),
+            tx_bytes_per_sec: 2 * 1024 * 1024,
+            rx_bytes_per_sec: 0,
+        }];
+        for ts in [9000, 10000, 11000] {
+            let d = sm.evaluate_tick(
+                &make_sample(ts, 48.0, 52.0, 75.0, 125.0),
+                &hog,
+                &audit,
+                &cfg,
+                None,
+            );
+            assert!(matches!(
+                d.verdict,
+                DiagnosisVerdict::LocalProcessCongestion { .. }
+            ));
+            assert_eq!(sm.remediation_started_ms(), Some(9000));
+        }
     }
 }
