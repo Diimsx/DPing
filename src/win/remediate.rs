@@ -1,7 +1,11 @@
 use std::mem::{ManuallyDrop, size_of};
 use std::net::IpAddr;
+use std::time::Duration;
 
-use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, RPC_E_CHANGED_MODE, WIN32_ERROR};
+use windows::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_SERVICE_DOES_NOT_EXIST, RPC_E_CHANGED_MODE,
+    WIN32_ERROR,
+};
 use windows::Win32::NetworkManagement::IpHelper::{
     ConvertInterfaceLuidToGuid, ConvertInterfaceNameToLuidW, DNS_INTERFACE_SETTINGS,
     DNS_INTERFACE_SETTINGS_VERSION1, DNS_SETTING_NAMESERVER, FreeInterfaceDnsSettings,
@@ -20,10 +24,11 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::System::Services::{
     CloseServiceHandle, ControlService, OpenSCManagerW, OpenServiceW, QueryServiceStatusEx,
-    SC_HANDLE, SC_MANAGER_CONNECT, SC_STATUS_PROCESS_INFO, SERVICE_CONTROL_CONTINUE,
-    SERVICE_CONTROL_PAUSE, SERVICE_CONTROL_STOP, SERVICE_PAUSE_CONTINUE, SERVICE_PAUSED,
-    SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START, SERVICE_STATUS, SERVICE_STATUS_PROCESS,
-    SERVICE_STOP, SERVICE_STOPPED, StartServiceW,
+    SC_HANDLE, SC_MANAGER_CONNECT, SC_STATUS_PROCESS_INFO, SERVICE_CONTINUE_PENDING,
+    SERVICE_CONTROL_CONTINUE, SERVICE_CONTROL_PAUSE, SERVICE_CONTROL_STOP, SERVICE_PAUSE_CONTINUE,
+    SERVICE_PAUSE_PENDING, SERVICE_PAUSED, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START,
+    SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_PROCESS, SERVICE_STOP,
+    SERVICE_STOP_PENDING, SERVICE_STOPPED, StartServiceW,
 };
 use windows::Win32::System::Variant::{VARIANT, VT_BSTR, VT_I4, VariantClear};
 use windows::Win32::System::Wmi::{
@@ -35,8 +40,8 @@ use windows::core::{BSTR, GUID, PCWSTR, PWSTR};
 use super::adapter::find_adapter_class_subkey;
 use super::process::{lower_process_priority_impl, resume_process_impl, suspend_process_impl};
 use super::{
-    DnsBackup, ServiceBackup, SuspendedProcessRecord, SystemMutator, WinMutateError, exe_basename,
-    read_wide_ptr, to_wide_null,
+    DnsBackup, QosApplyBackup, ServiceBackup, SuspendedProcessRecord, SystemMutator,
+    WinMutateError, exe_basename, read_wide_ptr, to_wide_null,
 };
 
 const QOS_REG_KEY: &str = r"SYSTEM\CurrentControlSet\Services\Tcpip\QoS";
@@ -173,7 +178,12 @@ fn map_com_err(err: windows::core::Error, context: &str) -> WinMutateError {
     }
 }
 
-fn connect_wmi_standard_cimv2() -> Result<(ComGuard, IWbemServices), WinMutateError> {
+struct WmiSession {
+    services: IWbemServices,
+    _com: ComGuard,
+}
+
+fn connect_wmi_standard_cimv2() -> Result<WmiSession, WinMutateError> {
     let com = ComGuard::init_mta()?;
     // SAFETY: Creating local WMI locator COM instance.
     let locator: IWbemLocator = unsafe { CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER) }
@@ -200,10 +210,97 @@ fn connect_wmi_standard_cimv2() -> Result<(ComGuard, IWbemServices), WinMutateEr
     }
     .map_err(|e| map_com_err(e, "CoSetProxyBlanket"))?;
 
-    Ok((com, services))
+    // Drop `locator` before returning so only `services` and `_com` remain;
+    // `services` drops before `_com` (`CoUninitialize`) by struct field declaration order.
+    drop(locator);
+    Ok(WmiSession {
+        services,
+        _com: com,
+    })
 }
 
-fn set_qos_nla_override(enable: bool) -> Result<(), WinMutateError> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum NlaRestoreAction {
+    DeleteValue,
+    SetSz(String),
+}
+
+pub(crate) fn plan_nla_restore_action(previous_nla: Option<&str>) -> NlaRestoreAction {
+    match previous_nla {
+        Some(prev) => NlaRestoreAction::SetSz(prev.to_string()),
+        None => NlaRestoreAction::DeleteValue,
+    }
+}
+
+fn read_existing_nla_value(hkey: HKEY, val_w: &[u16]) -> Result<Option<String>, WinMutateError> {
+    let mut reg_type = REG_VALUE_TYPE::default();
+    let mut byte_len = 0u32;
+    // SAFETY: Querying size and type of `Do not use NLA`.
+    let q_err = unsafe {
+        RegQueryValueExW(
+            hkey,
+            PCWSTR(val_w.as_ptr()),
+            None,
+            Some(&mut reg_type),
+            None,
+            Some(&mut byte_len),
+        )
+    };
+    if q_err == ERROR_FILE_NOT_FOUND {
+        return Ok(None);
+    }
+    if q_err != WIN32_ERROR(0) {
+        return Err(map_win32_code(q_err.0, "RegQueryValueExW(Do not use NLA)"));
+    }
+
+    if reg_type == REG_SZ {
+        let units = (byte_len as usize).div_ceil(2).max(1);
+        let mut buf = vec![0u16; units];
+        let mut actual_bytes = (buf.len() * 2) as u32;
+        let q2 = unsafe {
+            RegQueryValueExW(
+                hkey,
+                PCWSTR(val_w.as_ptr()),
+                None,
+                Some(&mut reg_type),
+                Some(buf.as_mut_ptr().cast::<u8>()),
+                Some(&mut actual_bytes),
+            )
+        };
+        if q2 != WIN32_ERROR(0) {
+            return Err(map_win32_code(q2.0, "RegQueryValueExW(Do not use NLA)"));
+        }
+        let read_units = ((actual_bytes as usize) / 2).min(buf.len());
+        let end = buf[..read_units]
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(read_units);
+        return Ok(Some(String::from_utf16_lossy(&buf[..end])));
+    }
+
+    if reg_type == REG_DWORD && byte_len == size_of::<u32>() as u32 {
+        let mut dword_val = 0u32;
+        let mut actual_bytes = size_of::<u32>() as u32;
+        let q2 = unsafe {
+            RegQueryValueExW(
+                hkey,
+                PCWSTR(val_w.as_ptr()),
+                None,
+                Some(&mut reg_type),
+                Some((&raw mut dword_val).cast::<u8>()),
+                Some(&mut actual_bytes),
+            )
+        };
+        if q2 != WIN32_ERROR(0) {
+            return Err(map_win32_code(q2.0, "RegQueryValueExW(Do not use NLA)"));
+        }
+        return Ok(Some(dword_val.to_string()));
+    }
+
+    Ok(None)
+}
+
+fn backup_and_set_qos_nla() -> Result<Option<String>, WinMutateError> {
     let key_w = to_wide_null(QOS_REG_KEY);
     let val_w = to_wide_null(QOS_NLA_VALUE);
     let mut hkey = HKEY::default();
@@ -226,27 +323,247 @@ fn set_qos_nla_override(enable: bool) -> Result<(), WinMutateError> {
     }
     let key_guard = OwnedRegKey(hkey);
 
-    if enable {
-        let data_w = to_wide_null("1");
-        let bytes =
-            unsafe { std::slice::from_raw_parts(data_w.as_ptr().cast::<u8>(), data_w.len() * 2) };
-        let set_err = unsafe {
-            RegSetValueExW(
-                key_guard.0,
-                PCWSTR(val_w.as_ptr()),
-                Some(0),
-                REG_SZ,
-                Some(bytes),
-            )
-        };
-        if set_err != WIN32_ERROR(0) {
-            return Err(map_win32_code(set_err.0, "RegSetValueExW(Do not use NLA)"));
-        }
-    } else {
-        let _ = unsafe { RegDeleteValueW(key_guard.0, PCWSTR(val_w.as_ptr())) };
+    let previous = read_existing_nla_value(key_guard.0, &val_w)?;
+
+    let data_w = to_wide_null("1");
+    let bytes =
+        unsafe { std::slice::from_raw_parts(data_w.as_ptr().cast::<u8>(), data_w.len() * 2) };
+    let set_err = unsafe {
+        RegSetValueExW(
+            key_guard.0,
+            PCWSTR(val_w.as_ptr()),
+            Some(0),
+            REG_SZ,
+            Some(bytes),
+        )
+    };
+    if set_err != WIN32_ERROR(0) {
+        return Err(map_win32_code(set_err.0, "RegSetValueExW(Do not use NLA)"));
     }
 
+    Ok(previous)
+}
+
+fn restore_qos_nla(previous_nla: Option<&str>) -> Result<(), WinMutateError> {
+    let key_w = to_wide_null(QOS_REG_KEY);
+    let val_w = to_wide_null(QOS_NLA_VALUE);
+
+    match plan_nla_restore_action(previous_nla) {
+        NlaRestoreAction::DeleteValue => {
+            let mut hkey = HKEY::default();
+            let open_err = unsafe {
+                RegOpenKeyExW(
+                    HKEY_LOCAL_MACHINE,
+                    PCWSTR(key_w.as_ptr()),
+                    Some(0),
+                    KEY_WRITE,
+                    &mut hkey,
+                )
+            };
+            if open_err == ERROR_FILE_NOT_FOUND {
+                return Ok(());
+            }
+            if open_err != WIN32_ERROR(0) {
+                return Err(map_win32_code(open_err.0, "RegOpenKeyExW(Tcpip\\QoS)"));
+            }
+            let key_guard = OwnedRegKey(hkey);
+            let del_err = unsafe { RegDeleteValueW(key_guard.0, PCWSTR(val_w.as_ptr())) };
+            if del_err != WIN32_ERROR(0) && del_err != ERROR_FILE_NOT_FOUND {
+                return Err(map_win32_code(
+                    del_err.0,
+                    "RegDeleteValueW(Do not use NLA)",
+                ));
+            }
+            Ok(())
+        }
+        NlaRestoreAction::SetSz(prev_val) => {
+            let mut hkey = HKEY::default();
+            let open_err = unsafe {
+                RegCreateKeyExW(
+                    HKEY_LOCAL_MACHINE,
+                    PCWSTR(key_w.as_ptr()),
+                    Some(0),
+                    None,
+                    REG_OPTION_NON_VOLATILE,
+                    KEY_WRITE,
+                    None,
+                    &mut hkey,
+                    None,
+                )
+            };
+            if open_err != WIN32_ERROR(0) {
+                return Err(map_win32_code(open_err.0, "RegCreateKeyExW(Tcpip\\QoS)"));
+            }
+            let key_guard = OwnedRegKey(hkey);
+            let data_w = to_wide_null(&prev_val);
+            let bytes = unsafe {
+                std::slice::from_raw_parts(data_w.as_ptr().cast::<u8>(), data_w.len() * 2)
+            };
+            let set_err = unsafe {
+                RegSetValueExW(
+                    key_guard.0,
+                    PCWSTR(val_w.as_ptr()),
+                    Some(0),
+                    REG_SZ,
+                    Some(bytes),
+                )
+            };
+            if set_err != WIN32_ERROR(0) {
+                return Err(map_win32_code(set_err.0, "RegSetValueExW(Do not use NLA)"));
+            }
+            Ok(())
+        }
+    }
+}
+
+fn delete_active_qos_policies(
+    services: &IWbemServices,
+    policy_names: &[String],
+) -> Result<(), WinMutateError> {
+    let lang = BSTR::from("WQL");
+    let query =
+        BSTR::from("SELECT * FROM MSFT_NetQosPolicySettingData WHERE PolicyStore = 'ActiveStore'");
+    // SAFETY: Enumerating ActiveStore QoS policies via WQL.
+    let enum_obj = unsafe {
+        services.ExecQuery(
+            &lang,
+            &query,
+            WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
+            None,
+        )
+    }
+    .map_err(|e| map_com_err(e, "IWbemServices::ExecQuery(ActiveStore QoS)"))?;
+
+    let mut objects = [None];
+    let mut returned = 0u32;
+    loop {
+        // SAFETY: Reading one WMI object at a time from enumerator.
+        let hr = unsafe { enum_obj.Next(WBEM_INFINITE, &mut objects, &mut returned) };
+        if hr.0 != 0 || returned == 0 {
+            break;
+        }
+        if let Some(inst) = objects[0].take() {
+            let w_name = to_wide_null("Name");
+            let mut v_name = OwnedVariant(VARIANT::default());
+            let name_ok =
+                unsafe { inst.Get(PCWSTR(w_name.as_ptr()), 0, &mut v_name.0, None, None) }.is_ok();
+            let matches = if name_ok {
+                if let Some(name) = v_name.as_string() {
+                    policy_names.iter().any(|p| p == &name)
+                        || (policy_names.is_empty() && name.starts_with("DPing_"))
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
+            if matches {
+                let w_relpath = to_wide_null("__RELPATH");
+                let mut v_rel = OwnedVariant(VARIANT::default());
+                if unsafe { inst.Get(PCWSTR(w_relpath.as_ptr()), 0, &mut v_rel.0, None, None) }
+                    .is_ok()
+                {
+                    if let Some(relpath) = v_rel.as_string() {
+                        let bstr_path = BSTR::from(relpath.as_str());
+                        let _ = unsafe {
+                            services.DeleteInstance(&bstr_path, Default::default(), None, None)
+                        };
+                    }
+                }
+            }
+        }
+    }
     Ok(())
+}
+
+pub(crate) trait QosOps {
+    fn backup_and_set_nla(&mut self) -> Result<Option<String>, WinMutateError>;
+    fn create_policy(
+        &mut self,
+        policy_name: &str,
+        exe_name: &str,
+        dscp_value: i32,
+        throttle_bps: Option<u64>,
+    ) -> Result<(), WinMutateError>;
+    fn delete_policies(&mut self, names: &[String]) -> Result<(), WinMutateError>;
+    fn restore_nla(&mut self, previous: Option<&str>) -> Result<(), WinMutateError>;
+}
+
+struct WinQosOps<'a> {
+    services: &'a IWbemServices,
+}
+
+impl QosOps for WinQosOps<'_> {
+    fn backup_and_set_nla(&mut self) -> Result<Option<String>, WinMutateError> {
+        backup_and_set_qos_nla()
+    }
+
+    fn create_policy(
+        &mut self,
+        policy_name: &str,
+        exe_name: &str,
+        dscp_value: i32,
+        throttle_bps: Option<u64>,
+    ) -> Result<(), WinMutateError> {
+        create_active_qos_policy(self.services, policy_name, exe_name, dscp_value, throttle_bps)
+    }
+
+    fn delete_policies(&mut self, names: &[String]) -> Result<(), WinMutateError> {
+        if names.is_empty() {
+            return Ok(());
+        }
+        delete_active_qos_policies(self.services, names)
+    }
+
+    fn restore_nla(&mut self, previous: Option<&str>) -> Result<(), WinMutateError> {
+        restore_qos_nla(previous)
+    }
+}
+
+pub(crate) fn apply_active_qos_with_ops(
+    game_exe: &str,
+    throttle_exes: &[String],
+    ops: &mut impl QosOps,
+) -> Result<QosApplyBackup, WinMutateError> {
+    if game_exe.trim().is_empty() {
+        return Err(WinMutateError::InvalidInput(
+            "game_exe cannot be empty".to_string(),
+        ));
+    }
+
+    let previous_nla_value = ops.backup_and_set_nla()?;
+    let mut created = Vec::new();
+
+    let mut attempt_create = |policy_name: String,
+                              exe_name: &str,
+                              dscp_value: i32,
+                              throttle_bps: Option<u64>|
+     -> Result<(), WinMutateError> {
+        if let Err(err) = ops.create_policy(&policy_name, exe_name, dscp_value, throttle_bps) {
+            let _ = ops.delete_policies(&created);
+            let _ = ops.restore_nla(previous_nla_value.as_deref());
+            return Err(err);
+        }
+        created.push(policy_name);
+        Ok(())
+    };
+
+    attempt_create("DPing_Game_High".to_string(), game_exe, 46, None)?;
+
+    for (idx, exe) in throttle_exes.iter().enumerate() {
+        if exe.trim().is_empty() {
+            continue;
+        }
+        let policy_name = format!("DPing_Throttle_{idx}");
+        // DSCP 8 (CS1 scavenger) + 1 Mbps cap on background bulk hogs.
+        attempt_create(policy_name, exe, 8, Some(1_000_000))?;
+    }
+
+    Ok(QosApplyBackup {
+        policy_names: created,
+        previous_nla_value,
+    })
 }
 
 fn create_active_qos_policy(
@@ -401,98 +718,214 @@ fn resolve_interface_guid(if_luid_or_name: &str) -> Result<GUID, WinMutateError>
     Ok(guid)
 }
 
+pub(crate) fn map_open_service_error(code: u32, svc_name: &str) -> WinMutateError {
+    if code == ERROR_ACCESS_DENIED.0 {
+        WinMutateError::AccessDenied(format!("OpenServiceW({svc_name}): access denied"))
+    } else if code == ERROR_SERVICE_DOES_NOT_EXIST.0 {
+        WinMutateError::NotFound(format!("service '{svc_name}' does not exist"))
+    } else {
+        WinMutateError::Win32Error {
+            code,
+            context: format!("OpenServiceW({svc_name})"),
+        }
+    }
+}
+
+pub(crate) trait ServiceOps {
+    fn open_and_query_state(&mut self, name: &str) -> Result<u32, WinMutateError>;
+    fn pause_or_stop_running(&mut self, name: &str) -> Result<bool, WinMutateError>;
+    fn continue_paused(&mut self, name: &str) -> Result<(), WinMutateError>;
+    fn start_stopped(&mut self, name: &str) -> Result<(), WinMutateError>;
+}
+
+struct WinScmOps {
+    scm: OwnedScHandle,
+}
+
+impl WinScmOps {
+    fn open_service(&self, name: &str, access: u32) -> Result<OwnedScHandle, WinMutateError> {
+        let w_name = to_wide_null(name);
+        // SAFETY: `self.scm.0` is a valid SCM handle.
+        let svc = unsafe { OpenServiceW(self.scm.0, PCWSTR(w_name.as_ptr()), access) }
+            .map_err(|e| map_open_service_error((e.code().0 as u32) & 0xFFFF, name))?;
+        Ok(OwnedScHandle(svc))
+    }
+
+    fn query_state(&self, svc: SC_HANDLE, name: &str) -> Result<u32, WinMutateError> {
+        let mut status = SERVICE_STATUS_PROCESS::default();
+        let mut needed = 0u32;
+        let status_bytes = unsafe {
+            std::slice::from_raw_parts_mut(
+                (&raw mut status).cast::<u8>(),
+                size_of::<SERVICE_STATUS_PROCESS>(),
+            )
+        };
+        unsafe {
+            QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO, Some(status_bytes), &mut needed)
+        }
+        .map_err(|e| map_win32_code((e.code().0 as u32) & 0xFFFF, &format!("QueryServiceStatusEx({name})")))?;
+        Ok(status.dwCurrentState.0)
+    }
+}
+
+impl ServiceOps for WinScmOps {
+    fn open_and_query_state(&mut self, name: &str) -> Result<u32, WinMutateError> {
+        let svc = self.open_service(
+            name,
+            SERVICE_QUERY_STATUS | SERVICE_PAUSE_CONTINUE | SERVICE_STOP | SERVICE_START,
+        )?;
+        self.query_state(svc.0, name)
+    }
+
+    fn pause_or_stop_running(&mut self, name: &str) -> Result<bool, WinMutateError> {
+        let svc = self.open_service(
+            name,
+            SERVICE_QUERY_STATUS | SERVICE_PAUSE_CONTINUE | SERVICE_STOP,
+        )?;
+        let mut ctrl_status = SERVICE_STATUS::default();
+        match unsafe { ControlService(svc.0, SERVICE_CONTROL_PAUSE, &mut ctrl_status) } {
+            Ok(()) => Ok(true),
+            Err(pause_err) => {
+                let pause_code = (pause_err.code().0 as u32) & 0xFFFF;
+                if pause_code == ERROR_ACCESS_DENIED.0 {
+                    return Err(map_win32_code(
+                        pause_code,
+                        &format!("ControlService({name}, PAUSE)"),
+                    ));
+                }
+                unsafe { ControlService(svc.0, SERVICE_CONTROL_STOP, &mut ctrl_status) }.map_err(
+                    |stop_err| {
+                        map_win32_code(
+                            (stop_err.code().0 as u32) & 0xFFFF,
+                            &format!("ControlService({name}, STOP)"),
+                        )
+                    },
+                )?;
+                Ok(true)
+            }
+        }
+    }
+
+    fn continue_paused(&mut self, name: &str) -> Result<(), WinMutateError> {
+        let svc = self.open_service(name, SERVICE_PAUSE_CONTINUE)?;
+        let mut ctrl = SERVICE_STATUS::default();
+        unsafe { ControlService(svc.0, SERVICE_CONTROL_CONTINUE, &mut ctrl) }.map_err(|e| {
+            map_win32_code(
+                (e.code().0 as u32) & 0xFFFF,
+                &format!("ControlService({name}, CONTINUE)"),
+            )
+        })
+    }
+
+    fn start_stopped(&mut self, name: &str) -> Result<(), WinMutateError> {
+        let svc = self.open_service(name, SERVICE_START)?;
+        unsafe { StartServiceW(svc.0, None) }.map_err(|e| {
+            map_win32_code(
+                (e.code().0 as u32) & 0xFFFF,
+                &format!("StartServiceW({name})"),
+            )
+        })
+    }
+}
+
+pub(crate) fn pause_update_services_with_ops(
+    ops: &mut impl ServiceOps,
+) -> Result<Vec<ServiceBackup>, WinMutateError> {
+    let mut backups = Vec::new();
+    for &svc_name in UPDATE_SERVICES {
+        let state = match ops.open_and_query_state(svc_name) {
+            Ok(s) => s,
+            Err(WinMutateError::NotFound(_)) => continue,
+            Err(err) => return Err(err),
+        };
+
+        if state == SERVICE_RUNNING.0 && ops.pause_or_stop_running(svc_name)? {
+            backups.push(ServiceBackup {
+                name: svc_name.to_string(),
+                previous_state: "Running".to_string(),
+                previous_start_type: None,
+            });
+        }
+    }
+    Ok(backups)
+}
+
+pub(crate) fn restore_services_with_ops(
+    backups: &[ServiceBackup],
+    ops: &mut impl ServiceOps,
+    poll_interval: Duration,
+) -> Result<(), WinMutateError> {
+    let mut first_err: Option<WinMutateError> = None;
+
+    for backup in backups {
+        if !backup.previous_state.eq_ignore_ascii_case("Running") {
+            continue;
+        }
+
+        let res = (|| -> Result<(), WinMutateError> {
+            let mut state = ops.open_and_query_state(&backup.name)?;
+            for _ in 0..10 {
+                if state != SERVICE_STOP_PENDING.0 && state != SERVICE_PAUSE_PENDING.0 {
+                    break;
+                }
+                std::thread::sleep(poll_interval);
+                state = ops.open_and_query_state(&backup.name)?;
+            }
+
+            if state == SERVICE_PAUSED.0 {
+                ops.continue_paused(&backup.name)
+            } else if state == SERVICE_STOPPED.0 {
+                ops.start_stopped(&backup.name)
+            } else if state == SERVICE_RUNNING.0
+                || state == SERVICE_START_PENDING.0
+                || state == SERVICE_CONTINUE_PENDING.0
+            {
+                Ok(())
+            } else {
+                Err(WinMutateError::Win32Error {
+                    code: state,
+                    context: format!(
+                        "service '{}' remained in transitional state {state} while restoring",
+                        backup.name
+                    ),
+                })
+            }
+        })();
+
+        if let Err(err) = res {
+            if first_err.is_none() {
+                first_err = Some(err);
+            }
+        }
+    }
+
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
 impl SystemMutator for WinSystemMutator {
     fn apply_active_qos(
         &self,
         game_exe: &str,
         throttle_exes: &[String],
-    ) -> Result<Vec<String>, WinMutateError> {
-        if game_exe.trim().is_empty() {
-            return Err(WinMutateError::InvalidInput(
-                "game_exe cannot be empty".to_string(),
-            ));
-        }
-
-        let (_com, services) = connect_wmi_standard_cimv2()?;
-        set_qos_nla_override(true)?;
-
-        let mut created = Vec::new();
-        let game_policy = "DPing_Game_High".to_string();
-        create_active_qos_policy(&services, &game_policy, game_exe, 46, None)?;
-        created.push(game_policy);
-
-        for (idx, exe) in throttle_exes.iter().enumerate() {
-            if exe.trim().is_empty() {
-                continue;
-            }
-            let policy_name = format!("DPing_Throttle_{idx}");
-            // DSCP 8 (CS1 scavenger) + 1 Mbps cap on background bulk hogs.
-            create_active_qos_policy(&services, &policy_name, exe, 8, Some(1_000_000))?;
-            created.push(policy_name);
-        }
-
-        Ok(created)
+    ) -> Result<QosApplyBackup, WinMutateError> {
+        let session = connect_wmi_standard_cimv2()?;
+        let mut ops = WinQosOps {
+            services: &session.services,
+        };
+        apply_active_qos_with_ops(game_exe, throttle_exes, &mut ops)
     }
 
-    fn clear_active_qos(&self, policy_names: &[String]) -> Result<(), WinMutateError> {
-        let (_com, services) = connect_wmi_standard_cimv2()?;
-        let lang = BSTR::from("WQL");
-        let query =
-            BSTR::from("SELECT * FROM MSFT_NetQosPolicySettingData WHERE PolicyStore = 'ActiveStore'");
-        // SAFETY: Enumerating ActiveStore QoS policies via WQL.
-        let enum_obj = unsafe {
-            services.ExecQuery(
-                &lang,
-                &query,
-                WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
-                None,
-            )
-        }
-        .map_err(|e| map_com_err(e, "IWbemServices::ExecQuery(ActiveStore QoS)"))?;
-
-        let mut objects = [None];
-        let mut returned = 0u32;
-        loop {
-            // SAFETY: Reading one WMI object at a time from enumerator.
-            let hr = unsafe { enum_obj.Next(WBEM_INFINITE, &mut objects, &mut returned) };
-            if hr.0 != 0 || returned == 0 {
-                break;
-            }
-            if let Some(inst) = objects[0].take() {
-                let w_name = to_wide_null("Name");
-                let mut v_name = OwnedVariant(VARIANT::default());
-                let name_ok = unsafe {
-                    inst.Get(PCWSTR(w_name.as_ptr()), 0, &mut v_name.0, None, None)
-                }
-                .is_ok();
-                let matches = if name_ok {
-                    if let Some(name) = v_name.as_string() {
-                        policy_names.iter().any(|p| p == &name) || name.starts_with("DPing_")
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                };
-
-                if matches {
-                    let w_relpath = to_wide_null("__RELPATH");
-                    let mut v_rel = OwnedVariant(VARIANT::default());
-                    if unsafe {
-                        inst.Get(PCWSTR(w_relpath.as_ptr()), 0, &mut v_rel.0, None, None)
-                    }
-                    .is_ok()
-                    {
-                        if let Some(relpath) = v_rel.as_string() {
-                            let bstr_path = BSTR::from(relpath.as_str());
-                            let _ = unsafe { services.DeleteInstance(&bstr_path, Default::default(), None, None) };
-                        }
-                    }
-                }
-            }
-        }
-
-        let _ = set_qos_nla_override(false);
+    fn clear_active_qos(
+        &self,
+        policy_names: &[String],
+        previous_nla: Option<&str>,
+    ) -> Result<(), WinMutateError> {
+        let session = connect_wmi_standard_cimv2()?;
+        delete_active_qos_policies(&session.services, policy_names)?;
+        restore_qos_nla(previous_nla)?;
         Ok(())
     }
 
@@ -500,117 +933,19 @@ impl SystemMutator for WinSystemMutator {
         // SAFETY: Opening local Service Control Manager with connect right.
         let scm = unsafe { OpenSCManagerW(None, None, SC_MANAGER_CONNECT) }
             .map_err(|e| map_win32_code((e.code().0 as u32) & 0xFFFF, "OpenSCManagerW"))?;
-        let scm_guard = OwnedScHandle(scm);
-
-        let mut backups = Vec::new();
-        for &svc_name in UPDATE_SERVICES {
-            let w_name = to_wide_null(svc_name);
-            let Ok(svc) = (unsafe {
-                OpenServiceW(
-                    scm_guard.0,
-                    PCWSTR(w_name.as_ptr()),
-                    SERVICE_QUERY_STATUS | SERVICE_PAUSE_CONTINUE | SERVICE_STOP | SERVICE_START,
-                )
-            }) else {
-                continue;
-            };
-            let svc_guard = OwnedScHandle(svc);
-
-            let mut status = SERVICE_STATUS_PROCESS::default();
-            let mut needed = 0u32;
-            let status_bytes = unsafe {
-                std::slice::from_raw_parts_mut(
-                    (&raw mut status).cast::<u8>(),
-                    size_of::<SERVICE_STATUS_PROCESS>(),
-                )
-            };
-            if unsafe {
-                QueryServiceStatusEx(
-                    svc_guard.0,
-                    SC_STATUS_PROCESS_INFO,
-                    Some(status_bytes),
-                    &mut needed,
-                )
-            }
-            .is_err()
-            {
-                continue;
-            }
-
-            if status.dwCurrentState == SERVICE_RUNNING {
-                let mut ctrl_status = SERVICE_STATUS::default();
-                let paused = unsafe { ControlService(svc_guard.0, SERVICE_CONTROL_PAUSE, &mut ctrl_status) }
-                    .is_ok();
-                let stopped = if !paused {
-                    unsafe { ControlService(svc_guard.0, SERVICE_CONTROL_STOP, &mut ctrl_status) }
-                        .is_ok()
-                } else {
-                    false
-                };
-                if paused || stopped {
-                    backups.push(ServiceBackup {
-                        name: svc_name.to_string(),
-                        previous_state: "Running".to_string(),
-                        previous_start_type: None,
-                    });
-                }
-            }
-        }
-        Ok(backups)
+        let mut ops = WinScmOps {
+            scm: OwnedScHandle(scm),
+        };
+        pause_update_services_with_ops(&mut ops)
     }
 
     fn restore_services(&self, backups: &[ServiceBackup]) -> Result<(), WinMutateError> {
         let scm = unsafe { OpenSCManagerW(None, None, SC_MANAGER_CONNECT) }
             .map_err(|e| map_win32_code((e.code().0 as u32) & 0xFFFF, "OpenSCManagerW"))?;
-        let scm_guard = OwnedScHandle(scm);
-
-        for backup in backups {
-            if !backup.previous_state.eq_ignore_ascii_case("Running") {
-                continue;
-            }
-            let w_name = to_wide_null(&backup.name);
-            let svc = unsafe {
-                OpenServiceW(
-                    scm_guard.0,
-                    PCWSTR(w_name.as_ptr()),
-                    SERVICE_QUERY_STATUS | SERVICE_PAUSE_CONTINUE | SERVICE_START,
-                )
-            }
-            .map_err(|e| map_win32_code((e.code().0 as u32) & 0xFFFF, "OpenServiceW"))?;
-            let svc_guard = OwnedScHandle(svc);
-
-            let mut status = SERVICE_STATUS_PROCESS::default();
-            let mut needed = 0u32;
-            let status_bytes = unsafe {
-                std::slice::from_raw_parts_mut(
-                    (&raw mut status).cast::<u8>(),
-                    size_of::<SERVICE_STATUS_PROCESS>(),
-                )
-            };
-            if unsafe {
-                QueryServiceStatusEx(
-                    svc_guard.0,
-                    SC_STATUS_PROCESS_INFO,
-                    Some(status_bytes),
-                    &mut needed,
-                )
-            }
-            .is_ok()
-            {
-                if status.dwCurrentState == SERVICE_PAUSED {
-                    let mut ctrl = SERVICE_STATUS::default();
-                    unsafe { ControlService(svc_guard.0, SERVICE_CONTROL_CONTINUE, &mut ctrl) }
-                        .map_err(|e| {
-                            map_win32_code((e.code().0 as u32) & 0xFFFF, "ControlService(CONTINUE)")
-                        })?;
-                } else if status.dwCurrentState == SERVICE_STOPPED {
-                    unsafe { StartServiceW(svc_guard.0, None) }.map_err(|e| {
-                        map_win32_code((e.code().0 as u32) & 0xFFFF, "StartServiceW")
-                    })?;
-                }
-            }
-        }
-        Ok(())
+        let mut ops = WinScmOps {
+            scm: OwnedScHandle(scm),
+        };
+        restore_services_with_ops(backups, &mut ops, Duration::from_millis(150))
     }
 
     fn lower_process_priority(&self, pid: u32) -> Result<(), WinMutateError> {
@@ -776,5 +1111,250 @@ impl SystemMutator for WinSystemMutator {
             return Err(map_win32_code(set_err.0, "SetInterfaceDnsSettings(restore)"));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_nla_restore_plan_deletes_when_absent_and_restores_when_present() {
+        assert_eq!(plan_nla_restore_action(None), NlaRestoreAction::DeleteValue);
+        assert_eq!(
+            plan_nla_restore_action(Some("0")),
+            NlaRestoreAction::SetSz("0".to_string())
+        );
+        assert_eq!(
+            plan_nla_restore_action(Some("1")),
+            NlaRestoreAction::SetSz("1".to_string())
+        );
+    }
+
+    #[test]
+    fn test_apply_active_qos_rolls_back_partial_policies_and_nla_on_failure() {
+        #[derive(Default)]
+        struct FakeQosOps {
+            previous_nla: Option<String>,
+            nla_written: Option<String>,
+            nla_restored_with: Option<Option<String>>,
+            created: Vec<String>,
+            deleted: Vec<String>,
+            fail_on_policy: Option<String>,
+        }
+
+        impl QosOps for FakeQosOps {
+            fn backup_and_set_nla(&mut self) -> Result<Option<String>, WinMutateError> {
+                self.nla_written = Some("1".to_string());
+                Ok(self.previous_nla.clone())
+            }
+
+            fn create_policy(
+                &mut self,
+                policy_name: &str,
+                _exe_name: &str,
+                _dscp_value: i32,
+                _throttle_bps: Option<u64>,
+            ) -> Result<(), WinMutateError> {
+                if self.fail_on_policy.as_deref() == Some(policy_name) {
+                    return Err(WinMutateError::ComError("injected failure".to_string()));
+                }
+                self.created.push(policy_name.to_string());
+                Ok(())
+            }
+
+            fn delete_policies(&mut self, names: &[String]) -> Result<(), WinMutateError> {
+                self.deleted.extend(names.iter().cloned());
+                Ok(())
+            }
+
+            fn restore_nla(&mut self, previous: Option<&str>) -> Result<(), WinMutateError> {
+                self.nla_restored_with = Some(previous.map(ToString::to_string));
+                Ok(())
+            }
+        }
+
+        let mut ops = FakeQosOps {
+            previous_nla: Some("0".to_string()),
+            fail_on_policy: Some("DPing_Throttle_1".to_string()),
+            ..Default::default()
+        };
+
+        let err = apply_active_qos_with_ops(
+            "VALORANT-Win64-Shipping.exe",
+            &["OneDrive.exe".to_string(), "Steam.exe".to_string()],
+            &mut ops,
+        )
+        .unwrap_err();
+        assert!(matches!(err, WinMutateError::ComError(_)));
+        assert_eq!(
+            ops.created,
+            vec!["DPing_Game_High".to_string(), "DPing_Throttle_0".to_string()]
+        );
+        assert_eq!(
+            ops.deleted,
+            vec!["DPing_Game_High".to_string(), "DPing_Throttle_0".to_string()]
+        );
+        assert_eq!(ops.nla_restored_with, Some(Some("0".to_string())));
+
+        // Also verify absent NLA -> None restored (which deletes NLA value) on first-policy failure.
+        let mut ops_none = FakeQosOps {
+            previous_nla: None,
+            fail_on_policy: Some("DPing_Game_High".to_string()),
+            ..Default::default()
+        };
+        let _ = apply_active_qos_with_ops("game.exe", &[], &mut ops_none).unwrap_err();
+        assert!(ops_none.deleted.is_empty());
+        assert_eq!(ops_none.nla_restored_with, Some(None));
+    }
+
+    #[test]
+    fn test_pause_update_services_surfaces_access_denied_and_ignores_missing() {
+        struct FakeScmOps {
+            responses: std::collections::HashMap<String, Result<u32, u32>>,
+            paused: Vec<String>,
+        }
+
+        impl ServiceOps for FakeScmOps {
+            fn open_and_query_state(&mut self, name: &str) -> Result<u32, WinMutateError> {
+                match self.responses.get(name) {
+                    Some(Ok(state)) => Ok(*state),
+                    Some(Err(code)) => Err(map_open_service_error(*code, name)),
+                    None => Err(WinMutateError::NotFound(name.to_string())),
+                }
+            }
+
+            fn pause_or_stop_running(&mut self, name: &str) -> Result<bool, WinMutateError> {
+                self.paused.push(name.to_string());
+                Ok(true)
+            }
+
+            fn continue_paused(&mut self, _name: &str) -> Result<(), WinMutateError> {
+                Ok(())
+            }
+
+            fn start_stopped(&mut self, _name: &str) -> Result<(), WinMutateError> {
+                Ok(())
+            }
+        }
+
+        // Case 1: ERROR_ACCESS_DENIED (5) must surface Err(AccessDenied), not Ok(vec![])!
+        let mut denied_map = std::collections::HashMap::new();
+        denied_map.insert("DoSvc".to_string(), Err(ERROR_ACCESS_DENIED.0));
+        let mut ops_denied = FakeScmOps {
+            responses: denied_map,
+            paused: Vec::new(),
+        };
+        let err = pause_update_services_with_ops(&mut ops_denied).unwrap_err();
+        assert!(matches!(err, WinMutateError::AccessDenied(_)));
+
+        // Case 2: ERROR_SERVICE_DOES_NOT_EXIST (1060) is ignored cleanly while Running service pauses.
+        let mut mixed_map = std::collections::HashMap::new();
+        mixed_map.insert("DoSvc".to_string(), Err(1060));
+        mixed_map.insert("UsoSvc".to_string(), Ok(SERVICE_RUNNING.0));
+        mixed_map.insert("BITS".to_string(), Ok(SERVICE_STOPPED.0));
+        mixed_map.insert("wuauserv".to_string(), Err(1060));
+        let mut ops_ok = FakeScmOps {
+            responses: mixed_map,
+            paused: Vec::new(),
+        };
+        let backups = pause_update_services_with_ops(&mut ops_ok).expect("missing SKUs ignored");
+        assert_eq!(backups.len(), 1);
+        assert_eq!(backups[0].name, "UsoSvc");
+    }
+
+    #[test]
+    fn test_restore_services_continues_after_error_and_handles_pending_states() {
+        use std::collections::{HashMap, VecDeque};
+
+        #[derive(Default)]
+        struct FakeRestoreOps {
+            states: HashMap<String, VecDeque<Result<u32, WinMutateError>>>,
+            actions: Vec<String>,
+        }
+
+        impl ServiceOps for FakeRestoreOps {
+            fn open_and_query_state(&mut self, name: &str) -> Result<u32, WinMutateError> {
+                let queue = self.states.get_mut(name).expect("service in test");
+                if queue.len() > 1 {
+                    queue.pop_front().unwrap()
+                } else {
+                    queue.front().unwrap().clone()
+                }
+            }
+
+            fn pause_or_stop_running(&mut self, _name: &str) -> Result<bool, WinMutateError> {
+                Ok(false)
+            }
+
+            fn continue_paused(&mut self, name: &str) -> Result<(), WinMutateError> {
+                if name == "BadSvc" {
+                    return Err(WinMutateError::AccessDenied("denied".to_string()));
+                }
+                self.actions.push(format!("continue:{name}"));
+                Ok(())
+            }
+
+            fn start_stopped(&mut self, name: &str) -> Result<(), WinMutateError> {
+                self.actions.push(format!("start:{name}"));
+                Ok(())
+            }
+        }
+
+        let mut ops = FakeRestoreOps::default();
+        // First service fails on continue
+        ops.states.insert(
+            "BadSvc".to_string(),
+            VecDeque::from([Ok(SERVICE_PAUSED.0)]),
+        );
+        // Second transitions STOP_PENDING -> STOPPED, must be started even though BadSvc failed!
+        ops.states.insert(
+            "PendingStopSvc".to_string(),
+            VecDeque::from([Ok(SERVICE_STOP_PENDING.0), Ok(SERVICE_STOPPED.0)]),
+        );
+        // Third transitions PAUSE_PENDING -> PAUSED
+        ops.states.insert(
+            "PendingPauseSvc".to_string(),
+            VecDeque::from([Ok(SERVICE_PAUSE_PENDING.0), Ok(SERVICE_PAUSED.0)]),
+        );
+        // Fourth is START_PENDING, treated as already restoring
+        ops.states.insert(
+            "StartingSvc".to_string(),
+            VecDeque::from([Ok(SERVICE_START_PENDING.0)]),
+        );
+
+        let backups = vec![
+            ServiceBackup {
+                name: "BadSvc".to_string(),
+                previous_state: "Running".to_string(),
+                previous_start_type: None,
+            },
+            ServiceBackup {
+                name: "PendingStopSvc".to_string(),
+                previous_state: "Running".to_string(),
+                previous_start_type: None,
+            },
+            ServiceBackup {
+                name: "PendingPauseSvc".to_string(),
+                previous_state: "Running".to_string(),
+                previous_start_type: None,
+            },
+            ServiceBackup {
+                name: "StartingSvc".to_string(),
+                previous_state: "Running".to_string(),
+                previous_start_type: None,
+            },
+        ];
+
+        let err = restore_services_with_ops(&backups, &mut ops, std::time::Duration::from_millis(1))
+            .unwrap_err();
+        assert!(matches!(err, WinMutateError::AccessDenied(_)));
+        assert_eq!(
+            ops.actions,
+            vec![
+                "start:PendingStopSvc".to_string(),
+                "continue:PendingPauseSvc".to_string()
+            ]
+        );
     }
 }

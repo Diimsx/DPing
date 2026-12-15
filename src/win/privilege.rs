@@ -22,6 +22,7 @@ use windows::core::{BSTR, Interface, PCWSTR};
 use super::{OwnedHandle, PrivilegeManager, WinMutateError};
 
 const AUTOSTART_TASK_NAME: &str = "DPingAutoStart";
+const AUTOSTART_TASK_ARGS: &str = "";
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct WinPrivilegeManager;
@@ -78,7 +79,13 @@ fn map_com_err(err: windows::core::Error, context: &str) -> WinMutateError {
     }
 }
 
-fn connect_task_root_folder() -> Result<(ComApartmentGuard, windows::Win32::System::TaskScheduler::ITaskFolder, ITaskService), WinMutateError> {
+struct TaskFolderSession {
+    folder: windows::Win32::System::TaskScheduler::ITaskFolder,
+    service: ITaskService,
+    _com: ComApartmentGuard,
+}
+
+fn connect_task_root_folder() -> Result<TaskFolderSession, WinMutateError> {
     let com = ComApartmentGuard::init()?;
     // SAFETY: Creating in-proc TaskScheduler COM object.
     let service: ITaskService = unsafe { CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER) }
@@ -94,7 +101,12 @@ fn connect_task_root_folder() -> Result<(ComApartmentGuard, windows::Win32::Syst
     let folder = unsafe { service.GetFolder(&root_path) }
         .map_err(|e| map_com_err(e, "ITaskService::GetFolder(\\)"))?;
 
-    Ok((com, folder, service))
+    // Fields drop in declaration order: `folder`, then `service`, then `_com` (`CoUninitialize`).
+    Ok(TaskFolderSession {
+        folder,
+        service,
+        _com: com,
+    })
 }
 
 const B64_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -211,83 +223,87 @@ impl PrivilegeManager for WinPrivilegeManager {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| WinMutateError::InvalidInput("invalid executable path".to_string()))?;
 
-        let (_com, folder, service) = connect_task_root_folder()?;
+        let session = connect_task_root_folder()?;
 
-        // SAFETY: Creating a new empty task definition via COM.
-        let task_def = unsafe { service.NewTask(0) }
-            .map_err(|e| map_com_err(e, "ITaskService::NewTask"))?;
+        // Inner block ensures all intermediate task COM proxies drop before `session._com` runs `CoUninitialize()`.
+        {
+            // SAFETY: Creating a new empty task definition via COM.
+            let task_def = unsafe { session.service.NewTask(0) }
+                .map_err(|e| map_com_err(e, "ITaskService::NewTask"))?;
 
-        // SAFETY: Configuring highest runlevel & interactive token logon on the task principal.
-        unsafe {
-            let principal = task_def
-                .Principal()
-                .map_err(|e| map_com_err(e, "ITaskDefinition::Principal"))?;
-            principal
-                .SetLogonType(TASK_LOGON_INTERACTIVE_TOKEN)
-                .map_err(|e| map_com_err(e, "IPrincipal::SetLogonType"))?;
-            principal
-                .SetRunLevel(TASK_RUNLEVEL_HIGHEST)
-                .map_err(|e| map_com_err(e, "IPrincipal::SetRunLevel"))?;
+            // SAFETY: Configuring highest runlevel & interactive token logon on the task principal.
+            unsafe {
+                let principal = task_def
+                    .Principal()
+                    .map_err(|e| map_com_err(e, "ITaskDefinition::Principal"))?;
+                principal
+                    .SetLogonType(TASK_LOGON_INTERACTIVE_TOKEN)
+                    .map_err(|e| map_com_err(e, "IPrincipal::SetLogonType"))?;
+                principal
+                    .SetRunLevel(TASK_RUNLEVEL_HIGHEST)
+                    .map_err(|e| map_com_err(e, "IPrincipal::SetRunLevel"))?;
 
-            let triggers = task_def
-                .Triggers()
-                .map_err(|e| map_com_err(e, "ITaskDefinition::Triggers"))?;
-            let _logon_trigger = triggers
-                .Create(TASK_TRIGGER_LOGON)
-                .map_err(|e| map_com_err(e, "ITriggerCollection::Create(LOGON)"))?;
+                let triggers = task_def
+                    .Triggers()
+                    .map_err(|e| map_com_err(e, "ITaskDefinition::Triggers"))?;
+                let _logon_trigger = triggers
+                    .Create(TASK_TRIGGER_LOGON)
+                    .map_err(|e| map_com_err(e, "ITriggerCollection::Create(LOGON)"))?;
 
-            let actions = task_def
-                .Actions()
-                .map_err(|e| map_com_err(e, "ITaskDefinition::Actions"))?;
-            let action = actions
-                .Create(TASK_ACTION_EXEC)
-                .map_err(|e| map_com_err(e, "IActionCollection::Create(EXEC)"))?;
-            let exec_action: IExecAction = action
-                .cast()
-                .map_err(|e| map_com_err(e, "IAction::cast::<IExecAction>"))?;
-            let bstr_exe = BSTR::from(exe_str);
-            exec_action
-                .SetPath(&bstr_exe)
-                .map_err(|e| map_com_err(e, "IExecAction::SetPath"))?;
-            let bstr_args = BSTR::from("--minimized");
-            exec_action
-                .SetArguments(&bstr_args)
-                .map_err(|e| map_com_err(e, "IExecAction::SetArguments"))?;
+                let actions = task_def
+                    .Actions()
+                    .map_err(|e| map_com_err(e, "ITaskDefinition::Actions"))?;
+                let action = actions
+                    .Create(TASK_ACTION_EXEC)
+                    .map_err(|e| map_com_err(e, "IActionCollection::Create(EXEC)"))?;
+                let exec_action: IExecAction = action
+                    .cast()
+                    .map_err(|e| map_com_err(e, "IAction::cast::<IExecAction>"))?;
+                let bstr_exe = BSTR::from(exe_str);
+                exec_action
+                    .SetPath(&bstr_exe)
+                    .map_err(|e| map_com_err(e, "IExecAction::SetPath"))?;
+                let bstr_args = BSTR::from(AUTOSTART_TASK_ARGS);
+                exec_action
+                    .SetArguments(&bstr_args)
+                    .map_err(|e| map_com_err(e, "IExecAction::SetArguments"))?;
 
-            let task_name = BSTR::from(AUTOSTART_TASK_NAME);
-            let empty = VARIANT::default();
-            folder
-                .RegisterTaskDefinition(
-                    &task_name,
-                    &task_def,
-                    TASK_CREATE_OR_UPDATE.0,
-                    &empty,
-                    &empty,
-                    TASK_LOGON_INTERACTIVE_TOKEN,
-                    &empty,
-                )
-                .map_err(|e| map_com_err(e, "ITaskFolder::RegisterTaskDefinition"))?;
+                let task_name = BSTR::from(AUTOSTART_TASK_NAME);
+                let empty = VARIANT::default();
+                session
+                    .folder
+                    .RegisterTaskDefinition(
+                        &task_name,
+                        &task_def,
+                        TASK_CREATE_OR_UPDATE.0,
+                        &empty,
+                        &empty,
+                        TASK_LOGON_INTERACTIVE_TOKEN,
+                        &empty,
+                    )
+                    .map_err(|e| map_com_err(e, "ITaskFolder::RegisterTaskDefinition"))?;
+            }
         }
 
         Ok(())
     }
 
     fn remove_autostart_task(&self) -> Result<(), WinMutateError> {
-        let (_com, folder, _service) = connect_task_root_folder()?;
+        let session = connect_task_root_folder()?;
         let task_name = BSTR::from(AUTOSTART_TASK_NAME);
-        // SAFETY: Deleting registered task from root folder.
-        unsafe { folder.DeleteTask(&task_name, 0) }
+        // SAFETY: Deleting registered task from root folder; `session.folder` drops before `session._com`.
+        unsafe { session.folder.DeleteTask(&task_name, 0) }
             .map_err(|e| map_com_err(e, "ITaskFolder::DeleteTask"))?;
         Ok(())
     }
 
     fn is_autostart_installed(&self) -> bool {
-        let Ok((_com, folder, _service)) = connect_task_root_folder() else {
+        let Ok(session) = connect_task_root_folder() else {
             return false;
         };
         let task_name = BSTR::from(AUTOSTART_TASK_NAME);
-        // SAFETY: Checking if task exists in root folder.
-        unsafe { folder.GetTask(&task_name) }.is_ok()
+        // SAFETY: Checking if task exists in root folder; `IRegisteredTask` drops before `session`.
+        unsafe { session.folder.GetTask(&task_name) }.is_ok()
     }
 
     fn dpapi_encrypt(&self, plain: &str) -> Result<String, WinMutateError> {
@@ -399,5 +415,41 @@ mod tests {
         let _elevated = pm.is_elevated();
         let err = pm.dpapi_decrypt("not-valid-b64!").unwrap_err();
         assert!(matches!(err, WinMutateError::InvalidInput(_)));
+    }
+
+    #[test]
+    fn test_autostart_task_uses_empty_arguments_and_com_drops_before_uninit() {
+        assert_eq!(AUTOSTART_TASK_ARGS, "");
+
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        struct DropOrderProbe {
+            log: Rc<RefCell<Vec<&'static str>>>,
+            label: &'static str,
+        }
+        impl Drop for DropOrderProbe {
+            fn drop(&mut self) {
+                self.log.borrow_mut().push(self.label);
+            }
+        }
+        struct OrderedPair {
+            _proxy: DropOrderProbe,
+            _com: DropOrderProbe,
+        }
+
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let pair = OrderedPair {
+            _proxy: DropOrderProbe {
+                log: Rc::clone(&log),
+                label: "proxy_release",
+            },
+            _com: DropOrderProbe {
+                log: Rc::clone(&log),
+                label: "co_uninitialize",
+            },
+        };
+        drop(pair);
+        assert_eq!(*log.borrow(), vec!["proxy_release", "co_uninitialize"]);
     }
 }

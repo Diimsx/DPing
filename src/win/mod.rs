@@ -38,6 +38,13 @@ pub struct RemoteEndpoint {
     pub remote_port: u16,
 }
 
+/// Backup state returned when applying ActiveStore QoS policies and NLA override.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QosApplyBackup {
+    pub policy_names: Vec<String>,
+    pub previous_nla_value: Option<String>,
+}
+
 /// Errors produced when starting or managing the ETW kernel network session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EtwError {
@@ -124,8 +131,12 @@ pub trait SystemMutator: Send + Sync {
         &self,
         game_exe: &str,
         throttle_exes: &[String],
-    ) -> Result<Vec<String>, WinMutateError>;
-    fn clear_active_qos(&self, policy_names: &[String]) -> Result<(), WinMutateError>;
+    ) -> Result<QosApplyBackup, WinMutateError>;
+    fn clear_active_qos(
+        &self,
+        policy_names: &[String],
+        previous_nla: Option<&str>,
+    ) -> Result<(), WinMutateError>;
     fn pause_update_services(&self) -> Result<Vec<ServiceBackup>, WinMutateError>;
     fn restore_services(&self, backups: &[ServiceBackup]) -> Result<(), WinMutateError>;
     fn lower_process_priority(&self, pid: u32) -> Result<(), WinMutateError>;
