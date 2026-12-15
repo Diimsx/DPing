@@ -1,0 +1,323 @@
+use std::fmt;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+use crate::storage::write_atomic;
+
+/// Live Windows process descriptor used to verify PID identity before crash recovery.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveProcessInfo {
+    pub pid: u32,
+    pub creation_time_100ns: u64,
+    pub name: String,
+    pub exe_path: Option<String>,
+}
+
+/// Saved Windows service state prior to temporary pause during a match.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceBackup {
+    pub name: String,
+    pub previous_state: String,
+    pub previous_start_type: Option<String>,
+}
+
+/// Saved adapter IPv4 DNS settings prior to temporary override.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DnsBackup {
+    pub interface_luid: String,
+    pub previous_ipv4_dns: Vec<String>,
+}
+
+/// Identity tuple for a suspended background process, guarding against Windows PID reuse.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SuspendedProcessRecord {
+    pub pid: u32,
+    pub creation_time_100ns: u64,
+    pub image_name: String,
+}
+
+/// Atomic crash-recovery ledger persisted before any system mutation is applied.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemSnapshot {
+    pub session_active: bool,
+    pub session_id: String,
+    pub created_at_epoch_s: u64,
+    pub qos_policies_created: Vec<String>,
+    pub previous_nla_value: Option<String>,
+    pub services: Vec<ServiceBackup>,
+    pub suspended_processes: Vec<SuspendedProcessRecord>,
+    pub adapter_power_tweak: Option<(String, String)>,
+    pub dns_backup: Option<DnsBackup>,
+}
+
+/// Deterministic recovery actions computed from a persisted snapshot and live process table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryPlan {
+    pub resume_pids: Vec<u32>,
+    pub skipped_recycled_pids: Vec<u32>,
+    pub services_to_restore: Vec<ServiceBackup>,
+    pub dns_to_restore: Option<DnsBackup>,
+    pub clear_qos: bool,
+}
+
+/// Non-fatal errors returned when loading `snapshot.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SnapshotLoadStatus {
+    CorruptedQuarantined(PathBuf),
+    IoError(String),
+}
+
+impl fmt::Display for SnapshotLoadStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::CorruptedQuarantined(path) => {
+                write!(f, "corrupt snapshot quarantined to {}", path.display())
+            }
+            Self::IoError(msg) => write!(f, "snapshot I/O error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for SnapshotLoadStatus {}
+
+fn exe_basename(name: &str) -> &str {
+    name.trim().rsplit(['\\', '/']).next().unwrap_or(name).trim()
+}
+
+fn current_epoch_s() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn build_quarantine_path(path: &Path) -> PathBuf {
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("snapshot");
+    let ts = current_epoch_s();
+    let candidate = path.with_file_name(format!("{stem}.{ts}.corrupt"));
+    if !candidate.exists() {
+        return candidate;
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    path.with_file_name(format!("{stem}.{ts}.{nanos}.corrupt"))
+}
+
+/// Loads `snapshot.json` if present, quarantining corrupt JSON aside without panicking.
+pub fn load_snapshot(path: &Path) -> Result<Option<SystemSnapshot>, SnapshotLoadStatus> {
+    let bytes = match fs::read(path) {
+        Ok(data) => data,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(SnapshotLoadStatus::IoError(err.to_string())),
+    };
+
+    match serde_json::from_slice::<SystemSnapshot>(&bytes) {
+        Ok(snapshot) => Ok(Some(snapshot)),
+        Err(_) => {
+            let quarantine_path = build_quarantine_path(path);
+            fs::rename(path, &quarantine_path)
+                .map_err(|err| SnapshotLoadStatus::IoError(err.to_string()))?;
+            Err(SnapshotLoadStatus::CorruptedQuarantined(quarantine_path))
+        }
+    }
+}
+
+/// Atomically persists `snap` to `path` via temp-write, `sync_all`, and `MoveFileExW`.
+pub fn save_snapshot_atomic(path: &Path, snap: &SystemSnapshot) -> io::Result<()> {
+    let bytes = serde_json::to_vec_pretty(snap)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    write_atomic(path, &bytes)
+}
+
+/// Removes `snapshot.json` if present after a verified rollback.
+pub fn clear_snapshot(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+/// Plans crash recovery while guarding against PID recycling by checking exact
+/// `pid + creation_time_100ns + image_name.eq_ignore_ascii_case`.
+pub fn plan_crash_recovery(snap: &SystemSnapshot, live: &[LiveProcessInfo]) -> RecoveryPlan {
+    let mut resume_pids = Vec::new();
+    let mut skipped_recycled_pids = Vec::new();
+
+    for rec in &snap.suspended_processes {
+        let target_name = exe_basename(&rec.image_name);
+        let exact_match = live.iter().any(|proc_info| {
+            proc_info.pid == rec.pid
+                && proc_info.creation_time_100ns == rec.creation_time_100ns
+                && exe_basename(&proc_info.name).eq_ignore_ascii_case(target_name)
+        });
+
+        if exact_match {
+            resume_pids.push(rec.pid);
+        } else {
+            skipped_recycled_pids.push(rec.pid);
+        }
+    }
+
+    RecoveryPlan {
+        resume_pids,
+        skipped_recycled_pids,
+        services_to_restore: snap.services.clone(),
+        dns_to_restore: snap.dns_backup.clone(),
+        clear_qos: !snap.qos_policies_created.is_empty() || snap.previous_nla_value.is_some(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_temp_test_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "dping_snapshot_{tag}_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        fs::create_dir_all(&dir).expect("create temp test dir");
+        dir
+    }
+
+    #[test]
+    fn test_crash_recovery_skips_recycled_pid_with_different_creation_time() {
+        let snap = SystemSnapshot {
+            session_active: true,
+            session_id: "sess-1".to_string(),
+            created_at_epoch_s: 1_700_000_000,
+            qos_policies_created: vec!["DPing_Game_High".to_string()],
+            previous_nla_value: Some("0".to_string()),
+            services: vec![ServiceBackup {
+                name: "DoSvc".to_string(),
+                previous_state: "Running".to_string(),
+                previous_start_type: None,
+            }],
+            suspended_processes: vec![
+                SuspendedProcessRecord {
+                    pid: 4120,
+                    creation_time_100ns: 1000,
+                    image_name: "OneDrive.exe".to_string(),
+                },
+                SuspendedProcessRecord {
+                    pid: 5200,
+                    creation_time_100ns: 2000,
+                    image_name: "Updater.exe".to_string(),
+                },
+            ],
+            adapter_power_tweak: None,
+            dns_backup: Some(DnsBackup {
+                interface_luid: "eth0".to_string(),
+                previous_ipv4_dns: vec!["192.168.1.1".to_string()],
+            }),
+        };
+
+        let live = vec![
+            LiveProcessInfo {
+                pid: 4120,
+                creation_time_100ns: 9999,
+                name: "svchost.exe".to_string(),
+                exe_path: Some("C:\\Windows\\System32\\svchost.exe".to_string()),
+            },
+            LiveProcessInfo {
+                pid: 5200,
+                creation_time_100ns: 2000,
+                name: "updater.exe".to_string(),
+                exe_path: None,
+            },
+        ];
+
+        let plan = plan_crash_recovery(&snap, &live);
+        assert_eq!(plan.resume_pids, vec![5200]);
+        assert_eq!(plan.skipped_recycled_pids, vec![4120]);
+        assert!(plan.clear_qos);
+        assert_eq!(plan.services_to_restore.len(), 1);
+        assert!(plan.dns_to_restore.is_some());
+
+        let snap_only_recycled = SystemSnapshot {
+            suspended_processes: vec![SuspendedProcessRecord {
+                pid: 4120,
+                creation_time_100ns: 1000,
+                image_name: "OneDrive.exe".to_string(),
+            }],
+            ..snap
+        };
+        let plan2 = plan_crash_recovery(&snap_only_recycled, &live[..1]);
+        assert!(plan2.resume_pids.is_empty());
+        assert_eq!(plan2.skipped_recycled_pids, vec![4120]);
+    }
+
+    #[test]
+    fn test_load_snapshot_quarantines_corrupt_json_without_panic() {
+        let dir = make_temp_test_dir("corrupt");
+        let snap_path = dir.join("snapshot.json");
+        fs::write(&snap_path, "{corrupt").expect("write corrupt json");
+
+        let result = load_snapshot(&snap_path);
+        match result {
+            Err(SnapshotLoadStatus::CorruptedQuarantined(quarantined)) => {
+                assert!(
+                    !snap_path.exists(),
+                    "original broken file should be moved aside"
+                );
+                assert!(quarantined.exists(), "quarantined file should exist");
+                assert!(
+                    quarantined
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .ends_with(".corrupt"),
+                    "quarantined file should end with .corrupt: {:?}",
+                    quarantined
+                );
+            }
+            other => panic!("expected CorruptedQuarantined, got {other:?}"),
+        }
+
+        assert_eq!(load_snapshot(&snap_path), Ok(None));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_save_and_load_snapshot_roundtrip_and_clear() {
+        let dir = make_temp_test_dir("roundtrip");
+        let snap_path = dir.join("snapshot.json");
+
+        let snap = SystemSnapshot {
+            session_active: true,
+            session_id: "sess-rt".to_string(),
+            created_at_epoch_s: 1_700_000_123,
+            qos_policies_created: vec!["DPing_Test".to_string()],
+            previous_nla_value: None,
+            services: vec![],
+            suspended_processes: vec![],
+            adapter_power_tweak: Some(("eth0".to_string(), "1".to_string())),
+            dns_backup: None,
+        };
+
+        save_snapshot_atomic(&snap_path, &snap).expect("save snapshot");
+        let loaded = load_snapshot(&snap_path).expect("load snapshot");
+        assert_eq!(loaded, Some(snap));
+
+        clear_snapshot(&snap_path).expect("clear snapshot");
+        assert_eq!(load_snapshot(&snap_path), Ok(None));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
