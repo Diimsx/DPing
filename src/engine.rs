@@ -1,0 +1,1653 @@
+use std::collections::{HashMap, VecDeque};
+use std::fmt;
+use std::net::IpAddr;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+use crate::analyzer::{
+    AdapterAudit, AnalyzerStateMachine, DiagnosisVerdict, LinkType, ProbeSample, ProcessBandwidth,
+    RemediationKind, RemediationOutcome,
+};
+use crate::config::{resolve_protection_decision, AppConfig, GameEntry, ProcessActionPolicy};
+use crate::pii::{
+    sanitize_diagnostic_bundle, DiagnosticHop, DiagnosticProcess, PiiContext, RawDiagnosticContext,
+    SanitizedBundle, UnknownIssueTicket,
+};
+use crate::snapshot::{
+    clear_snapshot, load_snapshot, plan_crash_recovery, save_snapshot_atomic, LiveProcessInfo,
+    SnapshotLoadStatus, SuspendedProcessRecord, SystemSnapshot,
+};
+use crate::storage::{append_rotating_jsonl, DataPaths};
+use crate::win::{
+    AdapterAuditor, EtwError, EtwTrafficSource, NetworkProber, PrivilegeManager, ProcessEnumerator,
+    SystemMutator,
+};
+
+const MAX_TRACEROUTE_TTL: u8 = 15;
+const LOSS_WINDOW_LEN: usize = 20;
+const JITTER_WINDOW_LEN: usize = 15;
+const SESSION_LOG_MAX_BYTES: u64 = 2 * 1024 * 1024;
+const SESSION_LOG_MAX_FILES: usize = 5;
+const MAX_RAW_LOGS: usize = 50;
+
+/// Privilege mode under which the DPing orchestrator is operating.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EngineMode {
+    FullAdmin,
+    LimitedUserMode,
+}
+
+/// Color-coded tray indicator state exposed to the daemon tray and UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TrayIndicator {
+    IdleGray,
+    GuardingGreen,
+    MitigatedYellow,
+    ExternalOrActionRed,
+}
+
+/// Single diagnostic sample point stored in the session timeline.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TimelinePoint {
+    pub timestamp_ms: u64,
+    pub anchor_rtt_ms: Option<f32>,
+    pub gateway_rtt_ms: Option<f32>,
+    pub jitter_ms: f32,
+    pub loss_pct: f32,
+    pub event_note: Option<String>,
+}
+
+/// Aggregated report for a completed or active gaming session.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionReport {
+    pub session_id: String,
+    pub game_name: String,
+    pub started_at_epoch_s: u64,
+    pub ended_at_epoch_s: Option<u64>,
+    pub timeline: Vec<TimelinePoint>,
+    pub actions_taken: Vec<String>,
+    pub external_fault_detected: bool,
+    pub rollback_verified: bool,
+    pub unknown_issue_ticket: Option<UnknownIssueTicket>,
+    pub latest_bundle: Option<SanitizedBundle>,
+}
+
+/// Live status snapshot exchanged with the UI over Named Pipe IPC.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EngineStatusSnapshot {
+    pub mode: EngineMode,
+    pub tray: TrayIndicator,
+    pub active_game: Option<String>,
+    pub current_ping_ms: Option<f32>,
+    pub current_jitter_ms: f32,
+    pub current_loss_pct: f32,
+    pub rollback_clean: bool,
+    pub latest_report: Option<SessionReport>,
+}
+
+/// Non-fatal or I/O errors produced by the DPing orchestrator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EngineError {
+    ProcessEnumeration(String),
+    Snapshot(String),
+}
+
+impl fmt::Display for EngineError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ProcessEnumeration(msg) => write!(f, "gagal membaca daftar proses: {msg}"),
+            Self::Snapshot(msg) => write!(f, "kesalahan snapshot pemulihan: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for EngineError {}
+
+struct ActiveSessionState {
+    session_id: String,
+    game: GameEntry,
+    game_pid: u32,
+    game_exe_path: Option<String>,
+    started_at_epoch_s: u64,
+    anchor_ip: Option<IpAddr>,
+    traffic_direction: String,
+    if_index: Option<u32>,
+    gateway_ip: Option<IpAddr>,
+    isp_hop2_ip: Option<IpAddr>,
+    border_hop_ip: Option<IpAddr>,
+    initial_hops: Vec<(u8, Option<IpAddr>, Option<f32>)>,
+    last_audit: Option<AdapterAudit>,
+    snapshot: SystemSnapshot,
+    services_paused: bool,
+    qos_applied: bool,
+    throttled_pids: Vec<u32>,
+    suspended_pids: Vec<u32>,
+    post_remediation_samples: Vec<ProbeSample>,
+    timeline: Vec<TimelinePoint>,
+    actions_taken: Vec<String>,
+    external_fault_detected: bool,
+    unknown_issue_ticket: Option<UnknownIssueTicket>,
+    latest_bundle: Option<SanitizedBundle>,
+    raw_logs: Vec<String>,
+    recent_anchor_rtts: VecDeque<f32>,
+    recent_loss_window: VecDeque<bool>,
+    last_traffic: Vec<ProcessBandwidth>,
+    process_actions: HashMap<u32, String>,
+}
+
+impl ActiveSessionState {
+    fn to_report(&self, ended_at_epoch_s: Option<u64>, rollback_verified: bool) -> SessionReport {
+        SessionReport {
+            session_id: self.session_id.clone(),
+            game_name: self.game.display_name.clone(),
+            started_at_epoch_s: self.started_at_epoch_s,
+            ended_at_epoch_s,
+            timeline: self.timeline.clone(),
+            actions_taken: self.actions_taken.clone(),
+            external_fault_detected: self.external_fault_detected,
+            rollback_verified,
+            unknown_issue_ticket: self.unknown_issue_ticket.clone(),
+            latest_bundle: self.latest_bundle.clone(),
+        }
+    }
+
+    fn push_log(&mut self, msg: impl Into<String>) {
+        if self.raw_logs.len() >= MAX_RAW_LOGS {
+            self.raw_logs.remove(0);
+        }
+        self.raw_logs.push(msg.into());
+    }
+
+    fn push_action_unique(&mut self, msg: String) {
+        if !self.actions_taken.contains(&msg) {
+            self.actions_taken.push(msg);
+        }
+    }
+}
+
+/// Core DPing orchestrator coordinating Windows inspection, 4-step diagnostics,
+/// crash-safe remediation, and post-game rollback.
+pub struct DpingEngine<P, N, A, E, M, U>
+where
+    P: ProcessEnumerator,
+    N: NetworkProber,
+    A: AdapterAuditor,
+    E: EtwTrafficSource,
+    M: SystemMutator,
+    U: PrivilegeManager,
+{
+    config: AppConfig,
+    paths: DataPaths,
+    process_enum: P,
+    prober: N,
+    auditor: A,
+    etw: E,
+    mutator: M,
+    privilege: U,
+    pii: PiiContext,
+    mode: EngineMode,
+    etw_started: bool,
+    analyzer: AnalyzerStateMachine,
+    active_session: Option<ActiveSessionState>,
+    latest_report: Option<SessionReport>,
+    rollback_clean: bool,
+    current_ping_ms: Option<f32>,
+    current_jitter_ms: f32,
+    current_loss_pct: f32,
+    tray: TrayIndicator,
+    started_instant: Instant,
+    session_counter: u64,
+}
+
+impl<P, N, A, E, M, U> DpingEngine<P, N, A, E, M, U>
+where
+    P: ProcessEnumerator,
+    N: NetworkProber,
+    A: AdapterAuditor,
+    E: EtwTrafficSource,
+    M: SystemMutator,
+    U: PrivilegeManager,
+{
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        config: AppConfig,
+        paths: DataPaths,
+        process_enum: P,
+        prober: N,
+        auditor: A,
+        etw: E,
+        mutator: M,
+        privilege: U,
+    ) -> Self {
+        let mode = if privilege.is_elevated() {
+            EngineMode::FullAdmin
+        } else {
+            EngineMode::LimitedUserMode
+        };
+
+        Self {
+            config,
+            paths,
+            process_enum,
+            prober,
+            auditor,
+            etw,
+            mutator,
+            privilege,
+            pii: default_pii_context(),
+            mode,
+            etw_started: false,
+            analyzer: AnalyzerStateMachine::new(),
+            active_session: None,
+            latest_report: None,
+            rollback_clean: true,
+            current_ping_ms: None,
+            current_jitter_ms: 0.0,
+            current_loss_pct: 0.0,
+            tray: TrayIndicator::IdleGray,
+            started_instant: Instant::now(),
+            session_counter: 0,
+        }
+    }
+
+    /// Overrides the PII scrubbing context (primarily for deterministic testing).
+    pub fn with_pii_context(mut self, pii: PiiContext) -> Self {
+        self.pii = pii;
+        self
+    }
+
+    /// Returns a reference to the current engine configuration.
+    pub fn current_config(&self) -> &AppConfig {
+        &self.config
+    }
+
+    /// Applies an updated runtime configuration.
+    pub fn update_config(&mut self, cfg: AppConfig) {
+        self.config = cfg;
+        if let Some(session) = &mut self.active_session {
+            if let Some(updated_game) = self
+                .config
+                .games
+                .iter()
+                .find(|g| g.id == session.game.id)
+                .cloned()
+            {
+                session.game = updated_game;
+            }
+        }
+    }
+
+    /// Returns a point-in-time snapshot of engine status and latest session report.
+    pub fn status_snapshot(&self) -> EngineStatusSnapshot {
+        let report = match &self.active_session {
+            Some(session) => Some(session.to_report(None, false)),
+            None => self.latest_report.clone(),
+        };
+
+        EngineStatusSnapshot {
+            mode: self.mode,
+            tray: self.tray,
+            active_game: self
+                .active_session
+                .as_ref()
+                .map(|s| s.game.display_name.clone()),
+            current_ping_ms: self.current_ping_ms,
+            current_jitter_ms: self.current_jitter_ms,
+            current_loss_pct: self.current_loss_pct,
+            rollback_clean: self.rollback_clean,
+            latest_report: report,
+        }
+    }
+
+    /// Recovers any leftover system mutations from a prior crash using `snapshot.json`,
+    /// quarantines corrupt snapshots safely, and initializes ETW in FullAdmin mode.
+    pub fn startup_recover(&mut self) -> Result<(), EngineError> {
+        self.mode = if self.privilege.is_elevated() {
+            EngineMode::FullAdmin
+        } else {
+            EngineMode::LimitedUserMode
+        };
+
+        if self.mode == EngineMode::LimitedUserMode {
+            // Never invoke ETW or SystemMutator when unprivileged.
+            self.rollback_clean = match load_snapshot(&self.paths.snapshot_path) {
+                Ok(Some(_)) => false,
+                Ok(None) | Err(SnapshotLoadStatus::CorruptedQuarantined(_)) => true,
+                Err(SnapshotLoadStatus::IoError(_)) => false,
+            };
+            return Ok(());
+        }
+
+        match load_snapshot(&self.paths.snapshot_path) {
+            Ok(None) => {
+                self.rollback_clean = true;
+            }
+            Err(SnapshotLoadStatus::CorruptedQuarantined(_)) => {
+                // Corrupt JSON was quarantined safely aside without panicking.
+                self.rollback_clean = true;
+            }
+            Err(SnapshotLoadStatus::IoError(msg)) => {
+                self.rollback_clean = false;
+                return Err(EngineError::Snapshot(msg));
+            }
+            Ok(Some(snap)) => {
+                let live = self
+                    .process_enum
+                    .list_processes()
+                    .map_err(|e| EngineError::ProcessEnumeration(e.to_string()))?;
+                let plan = plan_crash_recovery(&snap, &live);
+                let mut all_ok = true;
+
+                for pid in &plan.resume_pids {
+                    if let Some(rec) = snap
+                        .suspended_processes
+                        .iter()
+                        .find(|r| r.pid == *pid)
+                    {
+                        if self.mutator.resume_process(rec).is_err() {
+                            all_ok = false;
+                        }
+                    }
+                }
+
+                if !plan.services_to_restore.is_empty()
+                    && self.mutator.restore_services(&plan.services_to_restore).is_err()
+                {
+                    all_ok = false;
+                }
+
+                if plan.clear_qos
+                    && self
+                        .mutator
+                        .clear_active_qos(
+                            &snap.qos_policies_created,
+                            snap.previous_nla_value.as_deref(),
+                        )
+                        .is_err()
+                {
+                    all_ok = false;
+                }
+
+                if let Some(dns) = &plan.dns_to_restore {
+                    if self.mutator.restore_adapter_dns(dns).is_err() {
+                        all_ok = false;
+                    }
+                }
+
+                if let Some((if_luid, _)) = &snap.adapter_power_tweak {
+                    if self.mutator.set_adapter_power_saving(if_luid, false).is_err() {
+                        all_ok = false;
+                    }
+                }
+
+                if all_ok {
+                    clear_snapshot(&self.paths.snapshot_path)
+                        .map_err(|e| EngineError::Snapshot(e.to_string()))?;
+                }
+                self.rollback_clean = all_ok;
+            }
+        }
+
+        self.ensure_etw_started();
+        Ok(())
+    }
+
+    /// Executes one orchestrator poll cycle using monotonic elapsed time.
+    pub fn poll_tick(&mut self) -> Result<(), EngineError> {
+        let now_ms = self.started_instant.elapsed().as_millis() as u64;
+        self.poll_tick_at(now_ms)
+    }
+
+    /// Executes one orchestrator poll cycle at an explicit monotonic timestamp in milliseconds.
+    pub fn poll_tick_at(&mut self, timestamp_ms: u64) -> Result<(), EngineError> {
+        let live_procs = self
+            .process_enum
+            .list_processes()
+            .map_err(|e| EngineError::ProcessEnumeration(e.to_string()))?;
+
+        if let Some(session) = &self.active_session {
+            let game_alive = live_procs.iter().any(|p| {
+                p.pid == session.game_pid
+                    && exe_basename(&p.name)
+                        .eq_ignore_ascii_case(exe_basename(&session.game.exe_name))
+            });
+
+            if !game_alive {
+                self.finish_active_session(&live_procs);
+                return Ok(());
+            }
+
+            self.run_live_tick(timestamp_ms, &live_procs)?;
+            return Ok(());
+        }
+
+        if let Some((game, proc_info)) = self.find_running_game(&live_procs) {
+            self.start_game_session(game, proc_info)?;
+            self.run_live_tick(timestamp_ms, &live_procs)?;
+        } else {
+            self.tray = TrayIndicator::IdleGray;
+        }
+
+        Ok(())
+    }
+
+    /// Immediately rolls back any active session mutations and prepares for clean daemon exit.
+    pub fn shutdown_rollback(&mut self) -> Result<(), EngineError> {
+        if self.active_session.is_some() {
+            let live_procs = self.process_enum.list_processes().unwrap_or_default();
+            self.finish_active_session(&live_procs);
+            return Ok(());
+        }
+
+        if self.mode == EngineMode::FullAdmin && self.paths.snapshot_path.exists() {
+            self.startup_recover()?;
+        }
+
+        self.tray = TrayIndicator::IdleGray;
+        Ok(())
+    }
+
+    fn ensure_etw_started(&mut self) {
+        if self.mode != EngineMode::FullAdmin || self.etw_started {
+            return;
+        }
+        match self.etw.start() {
+            Ok(()) | Err(EtwError::AlreadyRunning) => {
+                self.etw_started = true;
+            }
+            Err(EtwError::AccessDenied(_)) => {
+                self.mode = EngineMode::LimitedUserMode;
+                self.etw_started = false;
+            }
+            Err(EtwError::SessionFailed(_)) => {
+                self.etw_started = false;
+            }
+        }
+    }
+
+    fn find_running_game(&self, live_procs: &[LiveProcessInfo]) -> Option<(GameEntry, LiveProcessInfo)> {
+        for game in &self.config.games {
+            if !game.enabled {
+                continue;
+            }
+            let target = exe_basename(&game.exe_name);
+            if let Some(proc_info) = live_procs
+                .iter()
+                .find(|p| exe_basename(&p.name).eq_ignore_ascii_case(target))
+            {
+                return Some((game.clone(), proc_info.clone()));
+            }
+        }
+        None
+    }
+
+    fn start_game_session(
+        &mut self,
+        game: GameEntry,
+        proc_info: LiveProcessInfo,
+    ) -> Result<(), EngineError> {
+        self.session_counter = self.session_counter.saturating_add(1);
+        let epoch_s = current_epoch_s();
+        let session_id = format!("sess-{epoch_s}-{}", self.session_counter);
+
+        self.ensure_etw_started();
+
+        let snapshot = SystemSnapshot {
+            session_active: true,
+            session_id: session_id.clone(),
+            created_at_epoch_s: epoch_s,
+            qos_policies_created: Vec::new(),
+            previous_nla_value: None,
+            services: Vec::new(),
+            suspended_processes: Vec::new(),
+            adapter_power_tweak: None,
+            dns_backup: None,
+        };
+
+        if self.mode == EngineMode::FullAdmin {
+            save_snapshot_atomic(&self.paths.snapshot_path, &snapshot)
+                .map_err(|e| EngineError::Snapshot(e.to_string()))?;
+            self.rollback_clean = false;
+        }
+
+        let mut session = ActiveSessionState {
+            session_id,
+            game,
+            game_pid: proc_info.pid,
+            game_exe_path: proc_info.exe_path,
+            started_at_epoch_s: epoch_s,
+            anchor_ip: None,
+            traffic_direction: "Belum terdeteksi".to_string(),
+            if_index: None,
+            gateway_ip: None,
+            isp_hop2_ip: None,
+            border_hop_ip: None,
+            initial_hops: Vec::new(),
+            last_audit: None,
+            snapshot,
+            services_paused: false,
+            qos_applied: false,
+            throttled_pids: Vec::new(),
+            suspended_pids: Vec::new(),
+            post_remediation_samples: Vec::new(),
+            timeline: Vec::new(),
+            actions_taken: Vec::new(),
+            external_fault_detected: false,
+            unknown_issue_ticket: None,
+            latest_bundle: None,
+            raw_logs: Vec::new(),
+            recent_anchor_rtts: VecDeque::with_capacity(JITTER_WINDOW_LEN),
+            recent_loss_window: VecDeque::with_capacity(LOSS_WINDOW_LEN),
+            last_traffic: Vec::new(),
+            process_actions: HashMap::new(),
+        };
+
+        self.discover_route_for_session(&mut session);
+        session.push_log(format!(
+            "Sesi {} dimulai untuk {} (PID {})",
+            session.session_id, session.game.display_name, session.game_pid
+        ));
+
+        self.analyzer = AnalyzerStateMachine::new();
+        self.tray = TrayIndicator::GuardingGreen;
+        self.current_ping_ms = None;
+        self.current_jitter_ms = 0.0;
+        self.current_loss_pct = 0.0;
+        self.active_session = Some(session);
+
+        Ok(())
+    }
+
+    fn discover_route_for_session(&self, session: &mut ActiveSessionState) {
+        let mut endpoint = None;
+        if self.mode == EngineMode::FullAdmin && self.etw_started {
+            let udp = self.etw.recent_udp_endpoints(session.game_pid);
+            endpoint = select_preferred_endpoint(&udp);
+        }
+        if endpoint.is_none() {
+            if let Ok(tcp) = self.prober.discover_tcp_endpoints(session.game_pid) {
+                endpoint = select_preferred_endpoint(&tcp);
+            }
+        }
+
+        let Some(ep) = endpoint else {
+            return;
+        };
+
+        session.anchor_ip = Some(ep.remote_ip);
+        let proto_label = match ep.proto {
+            crate::win::TransportProto::Udp => "UDP",
+            crate::win::TransportProto::Tcp => "TCP",
+        };
+        session.traffic_direction =
+            format!("{}:{} ({proto_label})", ep.remote_ip, ep.remote_port);
+
+        if let Ok(if_idx) = self.prober.best_interface_for(ep.remote_ip) {
+            session.if_index = Some(if_idx);
+            if let Ok(audit) = self.auditor.audit_active_adapter(if_idx) {
+                session.last_audit = Some(audit);
+            }
+        }
+
+        if let Ok(hops) = self.prober.bounded_traceroute(ep.remote_ip, MAX_TRACEROUTE_TTL) {
+            extract_route_hops(&hops, ep.remote_ip, session);
+            session.initial_hops = hops;
+        }
+    }
+
+    fn run_live_tick(
+        &mut self,
+        timestamp_ms: u64,
+        live_procs: &[LiveProcessInfo],
+    ) -> Result<(), EngineError> {
+        let mut session = self.active_session.take().expect("active session must exist");
+
+        if session.anchor_ip.is_none() {
+            self.discover_route_for_session(&mut session);
+        }
+
+        let gateway_rtt_ms = session
+            .gateway_ip
+            .and_then(|ip| self.prober.ping_once(ip, 400).ok().flatten());
+        let isp_hop2_rtt_ms = session
+            .isp_hop2_ip
+            .and_then(|ip| self.prober.ping_once(ip, 400).ok().flatten());
+        let border_hop_rtt_ms = session
+            .border_hop_ip
+            .and_then(|ip| self.prober.ping_once(ip, 500).ok().flatten());
+        let anchor_rtt_ms = session
+            .anchor_ip
+            .and_then(|ip| self.prober.ping_once(ip, 600).ok().flatten());
+
+        let gateway_lost = session.gateway_ip.is_some() && gateway_rtt_ms.is_none();
+        let anchor_lost = session.anchor_ip.is_some() && anchor_rtt_ms.is_none();
+
+        let sample = ProbeSample {
+            timestamp_ms,
+            gateway_rtt_ms,
+            isp_hop2_rtt_ms,
+            border_hop_rtt_ms,
+            anchor_rtt_ms,
+            gateway_lost,
+            anchor_lost,
+        };
+
+        update_live_metrics(
+            &mut session,
+            anchor_rtt_ms,
+            anchor_lost,
+            &mut self.current_ping_ms,
+            &mut self.current_jitter_ms,
+            &mut self.current_loss_pct,
+        );
+
+        let traffic = if self.mode == EngineMode::FullAdmin && self.etw_started {
+            self.etw.snapshot_and_reset_rates()
+        } else {
+            Vec::new()
+        };
+        session.last_traffic = traffic.clone();
+
+        if let Some(if_idx) = session.if_index {
+            if let Ok(fresh_audit) = self.auditor.audit_active_adapter(if_idx) {
+                session.last_audit = Some(fresh_audit);
+            }
+        }
+        let audit = session
+            .last_audit
+            .clone()
+            .unwrap_or_else(default_adapter_audit);
+
+        let was_remediation_active = self.analyzer.remediation_active();
+        let decision = self.analyzer.evaluate_tick(
+            &sample,
+            &traffic,
+            &audit,
+            &self.config,
+            Some(&session.game),
+        );
+
+        let mut event_note = verdict_event_note(&decision.verdict);
+
+        match &decision.remediation {
+            RemediationKind::None => {
+                if !self.analyzer.remediation_active() {
+                    self.tray = TrayIndicator::GuardingGreen;
+                }
+            }
+            RemediationKind::ThrottleAndPauseUpdates {
+                suspend_pids,
+                throttle_pids,
+            } => {
+                if self.mode == EngineMode::FullAdmin {
+                    self.apply_local_remediations(
+                        &mut session,
+                        live_procs,
+                        &traffic,
+                        suspend_pids,
+                        throttle_pids,
+                    )?;
+                    self.tray = TrayIndicator::MitigatedYellow;
+                } else {
+                    self.tray = TrayIndicator::ExternalOrActionRed;
+                }
+            }
+            RemediationKind::AdapterAndDnsAdvice => {
+                self.tray = TrayIndicator::ExternalOrActionRed;
+            }
+            RemediationKind::NotifyExternalIspShift => {
+                session.external_fault_detected = true;
+                self.tray = TrayIndicator::ExternalOrActionRed;
+                if let Some(note) = &event_note {
+                    session.push_action_unique(note.clone());
+                }
+            }
+            RemediationKind::EscalateUnknownIssue { signature } => {
+                self.tray = TrayIndicator::ExternalOrActionRed;
+                let msg = humanize_unknown_signature(signature);
+                event_note = Some(msg.clone());
+                session.push_action_unique(msg);
+            }
+        }
+
+        // Evaluate 5–10s post-remediation observation window on subsequent ticks.
+        if self.analyzer.remediation_active()
+            && (was_remediation_active
+                || self.analyzer.remediation_started_ms() != Some(timestamp_ms))
+        {
+            session.post_remediation_samples.push(sample.clone());
+            match self
+                .analyzer
+                .evaluate_remediation_outcome(&session.post_remediation_samples)
+            {
+                RemediationOutcome::Observing => {}
+                RemediationOutcome::Recovered => {
+                    session.post_remediation_samples.clear();
+                    self.tray = TrayIndicator::GuardingGreen;
+                    let note = "Latensi kembali stabil setelah mitigasi lokal.".to_string();
+                    event_note = Some(note.clone());
+                    session.push_action_unique(note);
+                }
+                RemediationOutcome::PersistsNeedsEscalation => {
+                    session.post_remediation_samples.clear();
+                    self.tray = TrayIndicator::ExternalOrActionRed;
+                    if let DiagnosisVerdict::UnknownRecurringIssue { signature } =
+                        self.analyzer.current_verdict().clone()
+                    {
+                        let friendly = humanize_unknown_signature(&signature);
+                        event_note = Some(friendly.clone());
+                        session.push_action_unique(friendly.clone());
+                        session.push_log(format!(
+                            "Gangguan berulang tidak teratasi setelah mitigasi: {friendly}"
+                        ));
+                        let bundle = build_sanitized_bundle(
+                            &session,
+                            live_procs,
+                            &audit,
+                            &friendly,
+                            &self.pii,
+                        );
+                        session.latest_bundle = Some(bundle.clone());
+                        if session.unknown_issue_ticket.is_none() {
+                            session.unknown_issue_ticket = Some(UnknownIssueTicket {
+                                app_version: env!("CARGO_PKG_VERSION").to_string(),
+                                issue_signature: signature,
+                                created_at_epoch_s: current_epoch_s(),
+                                bundle,
+                                ai_summary: None,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(note) = &event_note {
+            session.push_log(note.clone());
+        }
+
+        session.timeline.push(TimelinePoint {
+            timestamp_ms,
+            anchor_rtt_ms,
+            gateway_rtt_ms,
+            jitter_ms: self.current_jitter_ms,
+            loss_pct: self.current_loss_pct,
+            event_note,
+        });
+
+        let summary_text = match self.analyzer.current_verdict() {
+            DiagnosisVerdict::UnknownRecurringIssue { signature } => {
+                humanize_unknown_signature(signature)
+            }
+            verdict => verdict_summary(verdict),
+        };
+        session.latest_bundle = Some(build_sanitized_bundle(
+            &session,
+            live_procs,
+            &audit,
+            &summary_text,
+            &self.pii,
+        ));
+
+        self.active_session = Some(session);
+        Ok(())
+    }
+
+    fn apply_local_remediations(
+        &mut self,
+        session: &mut ActiveSessionState,
+        live_procs: &[LiveProcessInfo],
+        traffic: &[ProcessBandwidth],
+        suspend_pids: &[u32],
+        throttle_pids: &[u32],
+    ) -> Result<(), EngineError> {
+        if !session.services_paused {
+            if let Ok(backups) = self.mutator.pause_update_services() {
+                session.snapshot.services = backups;
+                save_snapshot_atomic(&self.paths.snapshot_path, &session.snapshot)
+                    .map_err(|e| EngineError::Snapshot(e.to_string()))?;
+                session.services_paused = true;
+                session.push_action_unique(
+                    "Menjeda sementara layanan Windows Update untuk menjaga latensi."
+                        .to_string(),
+                );
+            }
+        }
+
+        if !session.qos_applied {
+            let throttle_exes =
+                collect_throttle_exes(throttle_pids, live_procs, traffic, &session.game, &self.config);
+            if let Ok(qos_backup) = self
+                .mutator
+                .apply_active_qos(&session.game.exe_name, &throttle_exes)
+            {
+                session.snapshot.qos_policies_created = qos_backup.policy_names;
+                session.snapshot.previous_nla_value = qos_backup.previous_nla_value;
+                save_snapshot_atomic(&self.paths.snapshot_path, &session.snapshot)
+                    .map_err(|e| EngineError::Snapshot(e.to_string()))?;
+                session.qos_applied = true;
+                session.push_action_unique(
+                    "Menerapkan prioritas QoS ActiveStore untuk trafik game.".to_string(),
+                );
+            }
+        }
+
+        for &pid in throttle_pids {
+            if session.throttled_pids.contains(&pid) {
+                continue;
+            }
+            let Some(proc_name) = resolve_process_name(pid, live_procs, traffic) else {
+                continue;
+            };
+            let policy = resolve_protection_decision(&proc_name, Some(&session.game), &self.config);
+            if policy == ProcessActionPolicy::StrictProtected {
+                continue;
+            }
+            if self.mutator.lower_process_priority(pid).is_ok() {
+                session.throttled_pids.push(pid);
+                session
+                    .process_actions
+                    .insert(pid, "Prioritas diturunkan".to_string());
+                session.push_action_unique(format!(
+                    "Menurunkan prioritas {} (PID {}) selama pertandingan.",
+                    exe_basename(&proc_name),
+                    pid
+                ));
+            }
+        }
+
+        for &pid in suspend_pids {
+            if session.suspended_pids.contains(&pid) {
+                continue;
+            }
+            let Some(proc_info) = live_procs.iter().find(|p| p.pid == pid) else {
+                continue;
+            };
+            // Defense-in-depth: never suspend safelist, active game, or active game's launcher.
+            let policy =
+                resolve_protection_decision(&proc_info.name, Some(&session.game), &self.config);
+            if policy != ProcessActionPolicy::OptInSuspendAllowed {
+                continue;
+            }
+
+            let pending_rec = SuspendedProcessRecord {
+                pid: proc_info.pid,
+                creation_time_100ns: proc_info.creation_time_100ns,
+                image_name: proc_info.name.clone(),
+            };
+            session.snapshot.suspended_processes.push(pending_rec);
+            save_snapshot_atomic(&self.paths.snapshot_path, &session.snapshot)
+                .map_err(|e| EngineError::Snapshot(e.to_string()))?;
+
+            match self.mutator.suspend_process(
+                proc_info.pid,
+                proc_info.creation_time_100ns,
+                &proc_info.name,
+            ) {
+                Ok(rec) => {
+                    if let Some(slot) = session
+                        .snapshot
+                        .suspended_processes
+                        .iter_mut()
+                        .rfind(|r| r.pid == rec.pid)
+                    {
+                        *slot = rec.clone();
+                    }
+                    let _ = save_snapshot_atomic(&self.paths.snapshot_path, &session.snapshot);
+                    session.suspended_pids.push(pid);
+                    session
+                        .process_actions
+                        .insert(pid, "Dijeda sementara (opt-in)".to_string());
+                    session.push_action_unique(format!(
+                        "Menjeda sementara {} (PID {}) untuk meredam lonjakan ping.",
+                        exe_basename(&rec.image_name),
+                        rec.pid
+                    ));
+                }
+                Err(_) => {
+                    session
+                        .snapshot
+                        .suspended_processes
+                        .retain(|r| !(r.pid == proc_info.pid && r.creation_time_100ns == proc_info.creation_time_100ns));
+                    let _ = save_snapshot_atomic(&self.paths.snapshot_path, &session.snapshot);
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    fn finish_active_session(&mut self, live_procs: &[LiveProcessInfo]) {
+        let Some(mut session) = self.active_session.take() else {
+            return;
+        };
+
+        let mut rollback_ok = true;
+
+        if self.mode == EngineMode::FullAdmin {
+            let plan = plan_crash_recovery(&session.snapshot, live_procs);
+
+            for pid in &plan.resume_pids {
+                if let Some(rec) = session
+                    .snapshot
+                    .suspended_processes
+                    .iter()
+                    .find(|r| r.pid == *pid)
+                {
+                    if self.mutator.resume_process(rec).is_err() {
+                        rollback_ok = false;
+                    }
+                }
+            }
+
+            if session.qos_applied || plan.clear_qos {
+                if self
+                    .mutator
+                    .clear_active_qos(
+                        &session.snapshot.qos_policies_created,
+                        session.snapshot.previous_nla_value.as_deref(),
+                    )
+                    .is_err()
+                {
+                    rollback_ok = false;
+                }
+            }
+
+            if session.services_paused || !plan.services_to_restore.is_empty() {
+                if self
+                    .mutator
+                    .restore_services(&session.snapshot.services)
+                    .is_err()
+                {
+                    rollback_ok = false;
+                }
+            }
+
+            if let Some(dns) = &plan.dns_to_restore {
+                if self.mutator.restore_adapter_dns(dns).is_err() {
+                    rollback_ok = false;
+                }
+            }
+
+            if let Some((if_luid, _)) = &session.snapshot.adapter_power_tweak {
+                if self.mutator.set_adapter_power_saving(if_luid, false).is_err() {
+                    rollback_ok = false;
+                }
+            }
+
+            if rollback_ok {
+                if clear_snapshot(&self.paths.snapshot_path).is_err() {
+                    rollback_ok = false;
+                }
+            }
+        }
+
+        if rollback_ok
+            && (session.services_paused || session.qos_applied || !session.suspended_pids.is_empty())
+        {
+            session.push_action_unique(
+                "Semua setelan sistem dan proses latar belakang telah dikembalikan normal."
+                    .to_string(),
+            );
+        }
+
+        let ended_at = current_epoch_s();
+        let report = session.to_report(Some(ended_at), rollback_ok);
+        if let Ok(line) = serde_json::to_string(&report) {
+            let _ = append_rotating_jsonl(
+                &self.paths.logs_dir,
+                "sessions",
+                &line,
+                SESSION_LOG_MAX_BYTES,
+                SESSION_LOG_MAX_FILES,
+            );
+        }
+
+        self.latest_report = Some(report);
+        self.rollback_clean = rollback_ok;
+        self.tray = TrayIndicator::IdleGray;
+        self.current_ping_ms = None;
+        self.current_jitter_ms = 0.0;
+        self.current_loss_pct = 0.0;
+        self.analyzer = AnalyzerStateMachine::new();
+    }
+}
+
+fn default_pii_context() -> PiiContext {
+    PiiContext {
+        local_username: std::env::var("USERNAME").unwrap_or_default(),
+        hostname: std::env::var("COMPUTERNAME").unwrap_or_default(),
+        local_macs: Vec::new(),
+        bssids: Vec::new(),
+        ssids: Vec::new(),
+    }
+}
+
+fn current_epoch_s() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn exe_basename(name: &str) -> &str {
+    name.trim().rsplit(['\\', '/']).next().unwrap_or(name).trim()
+}
+
+fn is_non_loopback_ip(ip: IpAddr) -> bool {
+    !ip.is_loopback() && !ip.is_unspecified()
+}
+
+fn is_public_ipv4(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            let cgnat = o[0] == 100 && (o[1] & 0xC0) == 64;
+            !v4.is_private()
+                && !v4.is_loopback()
+                && !v4.is_link_local()
+                && !v4.is_unspecified()
+                && !cgnat
+        }
+        IpAddr::V6(_) => false,
+    }
+}
+
+fn select_preferred_endpoint(endpoints: &[crate::win::RemoteEndpoint]) -> Option<crate::win::RemoteEndpoint> {
+    endpoints
+        .iter()
+        .find(|ep| is_public_ipv4(ep.remote_ip))
+        .or_else(|| endpoints.iter().find(|ep| is_non_loopback_ip(ep.remote_ip)))
+        .cloned()
+}
+
+fn extract_route_hops(
+    hops: &[(u8, Option<IpAddr>, Option<f32>)],
+    anchor_ip: IpAddr,
+    session: &mut ActiveSessionState,
+) {
+    session.gateway_ip = hops
+        .iter()
+        .find(|(ttl, ip, _)| *ttl == 1 && ip.is_some())
+        .and_then(|(_, ip, _)| *ip);
+
+    session.isp_hop2_ip = hops
+        .iter()
+        .find(|(ttl, ip, _)| *ttl == 2 && ip.is_some())
+        .and_then(|(_, ip, _)| *ip);
+
+    session.border_hop_ip = hops
+        .iter()
+        .find(|(ttl, ip, _)| *ttl == 3 && ip.is_some_and(|addr| addr != anchor_ip))
+        .or_else(|| {
+            hops.iter()
+                .find(|(ttl, ip, _)| *ttl >= 3 && ip.is_some_and(|addr| addr != anchor_ip))
+        })
+        .or_else(|| {
+            hops.iter()
+                .find(|(ttl, ip, _)| *ttl == 3 && ip.is_some())
+        })
+        .and_then(|(_, ip, _)| *ip);
+}
+
+fn update_live_metrics(
+    session: &mut ActiveSessionState,
+    anchor_rtt_ms: Option<f32>,
+    anchor_lost: bool,
+    current_ping_ms: &mut Option<f32>,
+    current_jitter_ms: &mut f32,
+    current_loss_pct: &mut f32,
+) {
+    *current_ping_ms = anchor_rtt_ms;
+
+    if let Some(rtt) = anchor_rtt_ms.filter(|r| r.is_finite() && *r >= 0.0) {
+        if session.recent_anchor_rtts.len() >= JITTER_WINDOW_LEN {
+            session.recent_anchor_rtts.pop_front();
+        }
+        session.recent_anchor_rtts.push_back(rtt);
+    }
+
+    if session.recent_anchor_rtts.len() >= 2 {
+        let mut delta_sum = 0.0f32;
+        let mut prev: Option<f32> = None;
+        for &val in &session.recent_anchor_rtts {
+            if let Some(p) = prev {
+                delta_sum += (val - p).abs();
+            }
+            prev = Some(val);
+        }
+        *current_jitter_ms = delta_sum / (session.recent_anchor_rtts.len() - 1) as f32;
+    } else {
+        *current_jitter_ms = 0.0;
+    }
+
+    if session.recent_loss_window.len() >= LOSS_WINDOW_LEN {
+        session.recent_loss_window.pop_front();
+    }
+    session.recent_loss_window.push_back(anchor_lost);
+    let lost_count = session.recent_loss_window.iter().filter(|&&l| l).count();
+    *current_loss_pct = (lost_count as f32 / session.recent_loss_window.len() as f32) * 100.0;
+}
+
+fn default_adapter_audit() -> AdapterAudit {
+    AdapterAudit {
+        interface_name: "Default".to_string(),
+        link_type: LinkType::Unknown,
+        wifi_band_ghz: None,
+        signal_percent: None,
+        link_speed_mbps: 0,
+        power_saving_enabled: None,
+        dns_servers: Vec::new(),
+        dns_probe_ms: None,
+    }
+}
+
+fn resolve_process_name(
+    pid: u32,
+    live_procs: &[LiveProcessInfo],
+    traffic: &[ProcessBandwidth],
+) -> Option<String> {
+    live_procs
+        .iter()
+        .find(|p| p.pid == pid)
+        .map(|p| p.name.clone())
+        .or_else(|| traffic.iter().find(|t| t.pid == pid).map(|t| t.name.clone()))
+}
+
+fn collect_throttle_exes(
+    throttle_pids: &[u32],
+    live_procs: &[LiveProcessInfo],
+    traffic: &[ProcessBandwidth],
+    game: &GameEntry,
+    cfg: &AppConfig,
+) -> Vec<String> {
+    let mut exes = Vec::new();
+    for &pid in throttle_pids {
+        if let Some(name) = resolve_process_name(pid, live_procs, traffic) {
+            let policy = resolve_protection_decision(&name, Some(game), cfg);
+            if policy != ProcessActionPolicy::StrictProtected {
+                let base = exe_basename(&name).to_string();
+                if !exes.iter().any(|e: &String| e.eq_ignore_ascii_case(&base)) {
+                    exes.push(base);
+                }
+            }
+        }
+    }
+    exes
+}
+
+fn humanize_unknown_signature(signature: &str) -> String {
+    match signature {
+        "persistent_gateway_and_anchor_spike_post_remediation" => {
+            "Lonjakan latensi pada router rumah dan server game tetap terjadi setelah mitigasi lokal."
+                .to_string()
+        }
+        "persistent_anchor_spike_gt2x_no_local_hog" => {
+            "Latensi ke server game tetap tinggi (>2x baseline) tanpa aplikasi berat yang terdeteksi di PC ini."
+                .to_string()
+        }
+        _ => "Gangguan latensi berulang yang belum terklasifikasi tetap berlanjut setelah mitigasi lokal."
+            .to_string(),
+    }
+}
+
+fn verdict_event_note(verdict: &DiagnosisVerdict) -> Option<String> {
+    match verdict {
+        DiagnosisVerdict::Healthy => None,
+        DiagnosisVerdict::LocalProcessCongestion { offenders } => {
+            let names: Vec<&str> = offenders
+                .iter()
+                .take(3)
+                .map(|p| exe_basename(&p.name))
+                .collect();
+            Some(format!(
+                "Lonjakan ping dipicu trafik tinggi dari {}; mitigasi lokal diterapkan.",
+                names.join(", ")
+            ))
+        }
+        DiagnosisVerdict::LocalBufferbloatOrWifi { detail } => Some(detail.clone()),
+        DiagnosisVerdict::AdapterConfigSuboptimal { findings } => Some(findings.join(" ")),
+        DiagnosisVerdict::ExternalIspRouteShift {
+            border_hop_ms,
+            anchor_ms,
+        } => Some(format!(
+            "Gangguan rute ISP terdeteksi di hop perbatasan ({border_hop_ms:.0} ms) dan tujuan ({anchor_ms:.0} ms). Tidak ada perubahan lokal yang dilakukan."
+        )),
+        DiagnosisVerdict::UnknownRecurringIssue { signature } => {
+            Some(humanize_unknown_signature(signature))
+        }
+    }
+}
+
+fn verdict_summary(verdict: &DiagnosisVerdict) -> String {
+    verdict_event_note(verdict)
+        .unwrap_or_else(|| "Koneksi ke server game dalam kondisi stabil.".to_string())
+}
+
+fn build_sanitized_bundle(
+    session: &ActiveSessionState,
+    live_procs: &[LiveProcessInfo],
+    audit: &AdapterAudit,
+    diagnosis_summary: &str,
+    pii: &PiiContext,
+) -> SanitizedBundle {
+    let link_label = match audit.link_type {
+        LinkType::Ethernet => "Ethernet",
+        LinkType::WiFi => "Wi-Fi",
+        LinkType::Unknown => "Tidak diketahui",
+    };
+    let adapter_summary = format!(
+        "{} ({link_label}, {} Mbps, DNS: {})",
+        audit.interface_name,
+        audit.link_speed_mbps,
+        if audit.dns_servers.is_empty() {
+            "-".to_string()
+        } else {
+            audit.dns_servers.join(", ")
+        }
+    );
+
+    let hops = session
+        .initial_hops
+        .iter()
+        .map(|(ttl, ip, rtt)| DiagnosticHop {
+            ttl: *ttl,
+            addr: ip.map(|a| a.to_string()).unwrap_or_else(|| "*".to_string()),
+            rtt_ms: *rtt,
+            lost: ip.is_none() || rtt.is_none(),
+        })
+        .collect();
+
+    let processes = session
+        .last_traffic
+        .iter()
+        .map(|bw| {
+            let exe_path = live_procs
+                .iter()
+                .find(|p| p.pid == bw.pid)
+                .and_then(|p| p.exe_path.clone());
+            DiagnosticProcess {
+                name: bw.name.clone(),
+                exe_path,
+                tx_bytes_per_sec: bw.tx_bytes_per_sec,
+                rx_bytes_per_sec: bw.rx_bytes_per_sec,
+                action_taken: session.process_actions.get(&bw.pid).cloned(),
+            }
+        })
+        .collect();
+
+    let raw = RawDiagnosticContext {
+        game_name: session.game.display_name.clone(),
+        game_exe_path: session.game_exe_path.clone(),
+        traffic_direction: session.traffic_direction.clone(),
+        adapter_summary,
+        diagnosis_summary: diagnosis_summary.to_string(),
+        hops,
+        processes,
+        raw_logs: session.raw_logs.clone(),
+    };
+
+    sanitize_diagnostic_bundle(&raw, pii)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::io;
+    use std::path::Path;
+    use std::sync::{Arc, Mutex};
+
+    use crate::snapshot::{DnsBackup, ServiceBackup};
+    use crate::storage::resolve_data_paths;
+    use crate::win::{QosApplyBackup, RemoteEndpoint, TransportProto, WinMutateError};
+
+    fn make_temp_root(tag: &str) -> std::path::PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "dping_engine_unit_{tag}_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[derive(Clone, Default)]
+    struct UnitMock {
+        processes: Arc<Mutex<Vec<LiveProcessInfo>>>,
+        resumed: Arc<Mutex<Vec<u32>>>,
+        restored_services: Arc<Mutex<usize>>,
+        cleared_qos: Arc<Mutex<usize>>,
+        ping_anchor: Arc<Mutex<f32>>,
+        traffic: Arc<Mutex<Vec<ProcessBandwidth>>>,
+    }
+
+    impl ProcessEnumerator for UnitMock {
+        fn list_processes(&self) -> io::Result<Vec<LiveProcessInfo>> {
+            Ok(self.processes.lock().unwrap().clone())
+        }
+    }
+
+    impl NetworkProber for UnitMock {
+        fn discover_tcp_endpoints(&self, _pid: u32) -> io::Result<Vec<RemoteEndpoint>> {
+            Ok(Vec::new())
+        }
+        fn best_interface_for(&self, _dest: IpAddr) -> io::Result<u32> {
+            Ok(1)
+        }
+        fn bounded_traceroute(
+            &self,
+            dest: IpAddr,
+            _max_ttl: u8,
+        ) -> io::Result<Vec<(u8, Option<IpAddr>, Option<f32>)>> {
+            Ok(vec![
+                (1, Some("192.168.1.1".parse().unwrap()), Some(1.5)),
+                (2, Some("10.0.0.1".parse().unwrap()), Some(8.0)),
+                (3, Some("103.10.1.1".parse().unwrap()), Some(20.0)),
+                (4, Some(dest), Some(24.0)),
+            ])
+        }
+        fn ping_once(&self, dest: IpAddr, _timeout_ms: u32) -> io::Result<Option<f32>> {
+            if dest == "192.168.1.1".parse::<IpAddr>().unwrap() {
+                Ok(Some(1.5))
+            } else if dest == "10.0.0.1".parse::<IpAddr>().unwrap() {
+                Ok(Some(8.0))
+            } else if dest == "103.10.1.1".parse::<IpAddr>().unwrap() {
+                Ok(Some(20.0))
+            } else {
+                Ok(Some(*self.ping_anchor.lock().unwrap()))
+            }
+        }
+    }
+
+    impl AdapterAuditor for UnitMock {
+        fn audit_active_adapter(&self, _if_index: u32) -> io::Result<AdapterAudit> {
+            Ok(AdapterAudit {
+                interface_name: "Ethernet".to_string(),
+                link_type: LinkType::Ethernet,
+                wifi_band_ghz: None,
+                signal_percent: None,
+                link_speed_mbps: 1000,
+                power_saving_enabled: Some(false),
+                dns_servers: vec!["1.1.1.1".to_string()],
+                dns_probe_ms: Some(10.0),
+            })
+        }
+        fn benchmark_dns(&self, candidates: &[IpAddr]) -> Vec<(IpAddr, Option<f32>)> {
+            candidates.iter().map(|ip| (*ip, Some(10.0))).collect()
+        }
+    }
+
+    impl EtwTrafficSource for UnitMock {
+        fn start(&mut self) -> Result<(), EtwError> {
+            Ok(())
+        }
+        fn snapshot_and_reset_rates(&mut self) -> Vec<ProcessBandwidth> {
+            self.traffic.lock().unwrap().clone()
+        }
+        fn recent_udp_endpoints(&self, pid: u32) -> Vec<RemoteEndpoint> {
+            vec![RemoteEndpoint {
+                pid,
+                proto: TransportProto::Udp,
+                remote_ip: "203.0.113.55".parse().unwrap(),
+                remote_port: 7000,
+            }]
+        }
+    }
+
+    impl SystemMutator for UnitMock {
+        fn apply_active_qos(
+            &self,
+            game_exe: &str,
+            _throttle_exes: &[String],
+        ) -> Result<QosApplyBackup, WinMutateError> {
+            Ok(QosApplyBackup {
+                policy_names: vec![format!("DPing_Game_{game_exe}")],
+                previous_nla_value: Some("0".to_string()),
+            })
+        }
+        fn clear_active_qos(
+            &self,
+            _policy_names: &[String],
+            _previous_nla: Option<&str>,
+        ) -> Result<(), WinMutateError> {
+            *self.cleared_qos.lock().unwrap() += 1;
+            Ok(())
+        }
+        fn pause_update_services(&self) -> Result<Vec<ServiceBackup>, WinMutateError> {
+            Ok(vec![ServiceBackup {
+                name: "DoSvc".to_string(),
+                previous_state: "Running".to_string(),
+                previous_start_type: None,
+            }])
+        }
+        fn restore_services(&self, _backups: &[ServiceBackup]) -> Result<(), WinMutateError> {
+            *self.restored_services.lock().unwrap() += 1;
+            Ok(())
+        }
+        fn lower_process_priority(&self, _pid: u32) -> Result<(), WinMutateError> {
+            Ok(())
+        }
+        fn suspend_process(
+            &self,
+            pid: u32,
+            creation_time_100ns: u64,
+            name: &str,
+        ) -> Result<SuspendedProcessRecord, WinMutateError> {
+            Ok(SuspendedProcessRecord {
+                pid,
+                creation_time_100ns,
+                image_name: name.to_string(),
+            })
+        }
+        fn resume_process(&self, rec: &SuspendedProcessRecord) -> Result<(), WinMutateError> {
+            self.resumed.lock().unwrap().push(rec.pid);
+            Ok(())
+        }
+        fn set_adapter_power_saving(
+            &self,
+            _if_luid: &str,
+            _disable: bool,
+        ) -> Result<Option<(String, String)>, WinMutateError> {
+            Ok(None)
+        }
+        fn set_adapter_dns(
+            &self,
+            if_luid: &str,
+            _dns_servers: &[IpAddr],
+        ) -> Result<DnsBackup, WinMutateError> {
+            Ok(DnsBackup {
+                interface_luid: if_luid.to_string(),
+                previous_ipv4_dns: Vec::new(),
+            })
+        }
+        fn restore_adapter_dns(&self, _backup: &DnsBackup) -> Result<(), WinMutateError> {
+            Ok(())
+        }
+    }
+
+    impl PrivilegeManager for UnitMock {
+        fn is_elevated(&self) -> bool {
+            true
+        }
+        fn install_autostart_task(&self, _exe_path: &Path) -> Result<(), WinMutateError> {
+            Ok(())
+        }
+        fn remove_autostart_task(&self) -> Result<(), WinMutateError> {
+            Ok(())
+        }
+        fn is_autostart_installed(&self) -> bool {
+            false
+        }
+        fn dpapi_encrypt(&self, plain: &str) -> Result<String, WinMutateError> {
+            Ok(plain.to_string())
+        }
+        fn dpapi_decrypt(&self, b64: &str) -> Result<String, WinMutateError> {
+            Ok(b64.to_string())
+        }
+    }
+
+    #[test]
+    fn test_startup_recover_quarantines_corrupt_snapshot_and_skips_recycled_pid() {
+        let root = make_temp_root("recover");
+        let paths = resolve_data_paths(&root);
+        fs::create_dir_all(&paths.base_dir).unwrap();
+        fs::write(&paths.snapshot_path, "{corrupt_json").unwrap();
+
+        let mock = UnitMock::default();
+        let mut engine = DpingEngine::new(
+            AppConfig::default(),
+            paths.clone(),
+            mock.clone(),
+            mock.clone(),
+            mock.clone(),
+            mock.clone(),
+            mock.clone(),
+            mock.clone(),
+        );
+        engine.startup_recover().expect("corrupt snapshot quarantined");
+        assert!(engine.status_snapshot().rollback_clean);
+        assert!(!paths.snapshot_path.exists());
+
+        // Now write a valid snapshot with one matching process and one recycled PID
+        let snap = SystemSnapshot {
+            session_active: true,
+            session_id: "crash-1".to_string(),
+            created_at_epoch_s: 1_700_000_000,
+            qos_policies_created: vec!["DPing_Game_cs2.exe".to_string()],
+            previous_nla_value: Some("0".to_string()),
+            services: vec![ServiceBackup {
+                name: "DoSvc".to_string(),
+                previous_state: "Running".to_string(),
+                previous_start_type: None,
+            }],
+            suspended_processes: vec![
+                SuspendedProcessRecord {
+                    pid: 1001,
+                    creation_time_100ns: 111,
+                    image_name: "OneDrive.exe".to_string(),
+                },
+                SuspendedProcessRecord {
+                    pid: 1002,
+                    creation_time_100ns: 222,
+                    image_name: "OneDrive.exe".to_string(),
+                },
+            ],
+            adapter_power_tweak: None,
+            dns_backup: None,
+        };
+        save_snapshot_atomic(&paths.snapshot_path, &snap).unwrap();
+        *mock.processes.lock().unwrap() = vec![
+            LiveProcessInfo {
+                pid: 1001,
+                creation_time_100ns: 999,
+                name: "svchost.exe".to_string(),
+                exe_path: None,
+            },
+            LiveProcessInfo {
+                pid: 1002,
+                creation_time_100ns: 222,
+                name: "OneDrive.exe".to_string(),
+                exe_path: None,
+            },
+        ];
+
+        engine.startup_recover().expect("recover valid snapshot");
+        assert_eq!(*mock.resumed.lock().unwrap(), vec![1002]);
+        assert_eq!(*mock.cleared_qos.lock().unwrap(), 1);
+        assert_eq!(*mock.restored_services.lock().unwrap(), 1);
+        assert!(!paths.snapshot_path.exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_escalation_maps_snake_case_signature_to_indonesian_copy() {
+        let root = make_temp_root("escalation");
+        let paths = resolve_data_paths(&root);
+        let mock = UnitMock::default();
+        *mock.ping_anchor.lock().unwrap() = 22.0;
+        *mock.processes.lock().unwrap() = vec![
+            LiveProcessInfo {
+                pid: 2001,
+                creation_time_100ns: 10,
+                name: "VALORANT-Win64-Shipping.exe".to_string(),
+                exe_path: Some(r"C:\Users\Budi\Games\VALORANT-Win64-Shipping.exe".to_string()),
+            },
+            LiveProcessInfo {
+                pid: 2002,
+                creation_time_100ns: 20,
+                name: "OneDrive.exe".to_string(),
+                exe_path: None,
+            },
+        ];
+
+        let mut engine = DpingEngine::new(
+            AppConfig::default(),
+            paths,
+            mock.clone(),
+            mock.clone(),
+            mock.clone(),
+            mock.clone(),
+            mock.clone(),
+            mock.clone(),
+        )
+        .with_pii_context(PiiContext {
+            local_username: "Budi".to_string(),
+            ..PiiContext::default()
+        });
+        engine.startup_recover().unwrap();
+
+        for t in 0..3 {
+            engine.poll_tick_at(t * 1000).unwrap();
+        }
+
+        // Trigger local mitigation at t=3000
+        *mock.ping_anchor.lock().unwrap() = 120.0;
+        *mock.traffic.lock().unwrap() = vec![ProcessBandwidth {
+            pid: 2002,
+            name: "OneDrive.exe".to_string(),
+            tx_bytes_per_sec: 1_500_000,
+            rx_bytes_per_sec: 0,
+        }];
+        engine.poll_tick_at(3000).unwrap();
+
+        // Latency remains > 2x baseline for >= 5s after local hog stopped
+        mock.traffic.lock().unwrap().clear();
+        for t in [4000, 6000, 8500] {
+            engine.poll_tick_at(t).unwrap();
+        }
+
+        let report = engine
+            .status_snapshot()
+            .latest_report
+            .expect("active report present");
+        let ticket = report
+            .unknown_issue_ticket
+            .expect("unknown_issue_ticket created");
+        assert_eq!(
+            ticket.issue_signature,
+            "persistent_anchor_spike_gt2x_no_local_hog"
+        );
+        for action in &report.actions_taken {
+            assert!(!action.contains("persistent_anchor_spike_gt2x_no_local_hog"));
+        }
+        for point in &report.timeline {
+            if let Some(note) = &point.event_note {
+                assert!(!note.contains("persistent_anchor_spike_gt2x_no_local_hog"));
+            }
+        }
+        let bundle = report.latest_bundle.expect("bundle present");
+        assert!(!bundle
+            .diagnosis_summary
+            .contains("persistent_anchor_spike_gt2x_no_local_hog"));
+        assert!(!bundle.diagnosis_summary.is_empty());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}
