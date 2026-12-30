@@ -121,6 +121,7 @@ struct ActiveSessionState {
     snapshot: SystemSnapshot,
     services_paused: bool,
     qos_applied: bool,
+    local_mitigation_applied: bool,
     throttled_pids: Vec<u32>,
     suspended_pids: Vec<u32>,
     post_remediation_samples: Vec<ProbeSample>,
@@ -303,6 +304,13 @@ where
     /// Recovers any leftover system mutations from a prior crash using `snapshot.json`,
     /// quarantines corrupt snapshots safely, and initializes ETW in FullAdmin mode.
     pub fn startup_recover(&mut self) -> Result<(), EngineError> {
+        self.recover_snapshot_only()?;
+        self.ensure_etw_started();
+        Ok(())
+    }
+
+    /// Recovers leftover system mutations from `snapshot.json` without starting ETW.
+    fn recover_snapshot_only(&mut self) -> Result<(), EngineError> {
         self.mode = if self.privilege.is_elevated() {
             EngineMode::FullAdmin
         } else {
@@ -332,10 +340,13 @@ where
                 return Err(EngineError::Snapshot(msg));
             }
             Ok(Some(snap)) => {
-                let live = self
-                    .process_enum
-                    .list_processes()
-                    .map_err(|e| EngineError::ProcessEnumeration(e.to_string()))?;
+                let live = match self.process_enum.list_processes() {
+                    Ok(procs) => procs,
+                    Err(err) => {
+                        self.rollback_clean = false;
+                        return Err(EngineError::ProcessEnumeration(err.to_string()));
+                    }
+                };
                 let plan = plan_crash_recovery(&snap, &live);
                 let mut all_ok = true;
 
@@ -389,7 +400,6 @@ where
             }
         }
 
-        self.ensure_etw_started();
         Ok(())
     }
 
@@ -435,13 +445,37 @@ where
     /// Immediately rolls back any active session mutations and prepares for clean daemon exit.
     pub fn shutdown_rollback(&mut self) -> Result<(), EngineError> {
         if self.active_session.is_some() {
-            let live_procs = self.process_enum.list_processes().unwrap_or_default();
+            let has_pending_suspended = self.active_session.as_ref().is_some_and(|s| {
+                self.mode == EngineMode::FullAdmin
+                    && (!s.snapshot.suspended_processes.is_empty()
+                        || !s.suspended_pids.is_empty())
+            });
+            let live_procs = match self.process_enum.list_processes() {
+                Ok(procs) => procs,
+                Err(err) if has_pending_suspended => {
+                    self.rollback_clean = false;
+                    return Err(EngineError::ProcessEnumeration(err.to_string()));
+                }
+                Err(_) => Vec::new(),
+            };
             self.finish_active_session(&live_procs);
+            if !self.rollback_clean {
+                return Err(EngineError::Snapshot(
+                    "gagal mengembalikan seluruh perubahan sistem; snapshot pemulihan dipertahankan"
+                        .to_string(),
+                ));
+            }
             return Ok(());
         }
 
         if self.mode == EngineMode::FullAdmin && self.paths.snapshot_path.exists() {
-            self.startup_recover()?;
+            self.recover_snapshot_only()?;
+            if !self.rollback_clean {
+                return Err(EngineError::Snapshot(
+                    "gagal memulihkan snapshot tersisa; snapshot pemulihan dipertahankan"
+                        .to_string(),
+                ));
+            }
         }
 
         self.tray = TrayIndicator::IdleGray;
@@ -528,6 +562,7 @@ where
             snapshot,
             services_paused: false,
             qos_applied: false,
+            local_mitigation_applied: false,
             throttled_pids: Vec::new(),
             suspended_pids: Vec::new(),
             post_remediation_samples: Vec::new(),
@@ -668,11 +703,10 @@ where
             Some(&session.game),
         );
 
-        let mut event_note = verdict_event_note(&decision.verdict);
-
         match &decision.remediation {
             RemediationKind::None => {
                 if !self.analyzer.remediation_active() {
+                    session.local_mitigation_applied = false;
                     self.tray = TrayIndicator::GuardingGreen;
                 }
             }
@@ -681,35 +715,52 @@ where
                 throttle_pids,
             } => {
                 if self.mode == EngineMode::FullAdmin {
-                    self.apply_local_remediations(
+                    let res = self.apply_local_remediations(
                         &mut session,
                         live_procs,
                         &traffic,
                         suspend_pids,
                         throttle_pids,
-                    )?;
-                    self.tray = TrayIndicator::MitigatedYellow;
+                    );
+                    let applied = match res {
+                        Ok(applied) => applied,
+                        Err(err) => {
+                            self.active_session = Some(session);
+                            return Err(err);
+                        }
+                    };
+                    if applied || session.local_mitigation_applied {
+                        self.tray = TrayIndicator::MitigatedYellow;
+                    } else {
+                        self.tray = TrayIndicator::ExternalOrActionRed;
+                    }
                 } else {
                     self.tray = TrayIndicator::ExternalOrActionRed;
                 }
             }
             RemediationKind::AdapterAndDnsAdvice => {
+                if !was_remediation_active {
+                    session.local_mitigation_applied = false;
+                }
                 self.tray = TrayIndicator::ExternalOrActionRed;
             }
             RemediationKind::NotifyExternalIspShift => {
                 session.external_fault_detected = true;
                 self.tray = TrayIndicator::ExternalOrActionRed;
-                if let Some(note) = &event_note {
-                    session.push_action_unique(note.clone());
+                if let Some(note) = verdict_event_note(&decision.verdict, false) {
+                    session.push_action_unique(note);
                 }
             }
             RemediationKind::EscalateUnknownIssue { signature } => {
                 self.tray = TrayIndicator::ExternalOrActionRed;
-                let msg = humanize_unknown_signature(signature);
-                event_note = Some(msg.clone());
+                let msg =
+                    humanize_unknown_signature(signature, session.local_mitigation_applied);
                 session.push_action_unique(msg);
             }
         }
+
+        let mut event_note =
+            verdict_event_note(&decision.verdict, session.local_mitigation_applied);
 
         // Evaluate 5–10s post-remediation observation window on subsequent ticks.
         if self.analyzer.remediation_active()
@@ -723,9 +774,15 @@ where
             {
                 RemediationOutcome::Observing => {}
                 RemediationOutcome::Recovered => {
+                    let mitigated = session.local_mitigation_applied;
+                    session.local_mitigation_applied = false;
                     session.post_remediation_samples.clear();
                     self.tray = TrayIndicator::GuardingGreen;
-                    let note = "Latensi kembali stabil setelah mitigasi lokal.".to_string();
+                    let note = if mitigated {
+                        "Latensi kembali stabil setelah mitigasi lokal.".to_string()
+                    } else {
+                        "Latensi kembali stabil.".to_string()
+                    };
                     event_note = Some(note.clone());
                     session.push_action_unique(note);
                 }
@@ -735,12 +792,19 @@ where
                     if let DiagnosisVerdict::UnknownRecurringIssue { signature } =
                         self.analyzer.current_verdict().clone()
                     {
-                        let friendly = humanize_unknown_signature(&signature);
+                        let mitigated = session.local_mitigation_applied;
+                        let friendly = humanize_unknown_signature(&signature, mitigated);
                         event_note = Some(friendly.clone());
                         session.push_action_unique(friendly.clone());
-                        session.push_log(format!(
-                            "Gangguan berulang tidak teratasi setelah mitigasi: {friendly}"
-                        ));
+                        if mitigated {
+                            session.push_log(format!(
+                                "Gangguan berulang tidak teratasi setelah mitigasi: {friendly}"
+                            ));
+                        } else {
+                            session.push_log(format!(
+                                "Gangguan berulang belum teratasi tanpa perubahan lokal: {friendly}"
+                            ));
+                        }
                         let bundle = build_sanitized_bundle(
                             &session,
                             live_procs,
@@ -778,9 +842,9 @@ where
 
         let summary_text = match self.analyzer.current_verdict() {
             DiagnosisVerdict::UnknownRecurringIssue { signature } => {
-                humanize_unknown_signature(signature)
+                humanize_unknown_signature(signature, session.local_mitigation_applied)
             }
-            verdict => verdict_summary(verdict),
+            verdict => verdict_summary(verdict, session.local_mitigation_applied),
         };
         session.latest_bundle = Some(build_sanitized_bundle(
             &session,
@@ -801,13 +865,28 @@ where
         traffic: &[ProcessBandwidth],
         suspend_pids: &[u32],
         throttle_pids: &[u32],
-    ) -> Result<(), EngineError> {
+    ) -> Result<bool, EngineError> {
+        let mut applied_any = false;
+
         if !session.services_paused {
             if let Ok(backups) = self.mutator.pause_update_services() {
                 session.snapshot.services = backups;
-                save_snapshot_atomic(&self.paths.snapshot_path, &session.snapshot)
-                    .map_err(|e| EngineError::Snapshot(e.to_string()))?;
                 session.services_paused = true;
+                if let Err(err) =
+                    save_snapshot_atomic(&self.paths.snapshot_path, &session.snapshot)
+                {
+                    if self
+                        .mutator
+                        .restore_services(&session.snapshot.services)
+                        .is_ok()
+                    {
+                        session.snapshot.services.clear();
+                        session.services_paused = false;
+                    }
+                    return Err(EngineError::Snapshot(err.to_string()));
+                }
+                applied_any = true;
+                session.local_mitigation_applied = true;
                 session.push_action_unique(
                     "Menjeda sementara layanan Windows Update untuk menjaga latensi."
                         .to_string(),
@@ -824,9 +903,26 @@ where
             {
                 session.snapshot.qos_policies_created = qos_backup.policy_names;
                 session.snapshot.previous_nla_value = qos_backup.previous_nla_value;
-                save_snapshot_atomic(&self.paths.snapshot_path, &session.snapshot)
-                    .map_err(|e| EngineError::Snapshot(e.to_string()))?;
                 session.qos_applied = true;
+                if let Err(err) =
+                    save_snapshot_atomic(&self.paths.snapshot_path, &session.snapshot)
+                {
+                    if self
+                        .mutator
+                        .clear_active_qos(
+                            &session.snapshot.qos_policies_created,
+                            session.snapshot.previous_nla_value.as_deref(),
+                        )
+                        .is_ok()
+                    {
+                        session.snapshot.qos_policies_created.clear();
+                        session.snapshot.previous_nla_value = None;
+                        session.qos_applied = false;
+                    }
+                    return Err(EngineError::Snapshot(err.to_string()));
+                }
+                applied_any = true;
+                session.local_mitigation_applied = true;
                 session.push_action_unique(
                     "Menerapkan prioritas QoS ActiveStore untuk trafik game.".to_string(),
                 );
@@ -846,6 +942,8 @@ where
             }
             if self.mutator.lower_process_priority(pid).is_ok() {
                 session.throttled_pids.push(pid);
+                applied_any = true;
+                session.local_mitigation_applied = true;
                 session
                     .process_actions
                     .insert(pid, "Prioritas diturunkan".to_string());
@@ -877,8 +975,13 @@ where
                 image_name: proc_info.name.clone(),
             };
             session.snapshot.suspended_processes.push(pending_rec);
-            save_snapshot_atomic(&self.paths.snapshot_path, &session.snapshot)
-                .map_err(|e| EngineError::Snapshot(e.to_string()))?;
+            if let Err(err) = save_snapshot_atomic(&self.paths.snapshot_path, &session.snapshot) {
+                session.snapshot.suspended_processes.retain(|r| {
+                    !(r.pid == proc_info.pid
+                        && r.creation_time_100ns == proc_info.creation_time_100ns)
+                });
+                return Err(EngineError::Snapshot(err.to_string()));
+            }
 
             match self.mutator.suspend_process(
                 proc_info.pid,
@@ -896,6 +999,8 @@ where
                     }
                     let _ = save_snapshot_atomic(&self.paths.snapshot_path, &session.snapshot);
                     session.suspended_pids.push(pid);
+                    applied_any = true;
+                    session.local_mitigation_applied = true;
                     session
                         .process_actions
                         .insert(pid, "Dijeda sementara (opt-in)".to_string());
@@ -915,7 +1020,7 @@ where
             }
         }
 
-        Ok(())
+        Ok(applied_any)
     }
 
     fn finish_active_session(&mut self, live_procs: &[LiveProcessInfo]) {
@@ -1177,22 +1282,35 @@ fn collect_throttle_exes(
     exes
 }
 
-fn humanize_unknown_signature(signature: &str) -> String {
-    match signature {
-        "persistent_gateway_and_anchor_spike_post_remediation" => {
+fn humanize_unknown_signature(signature: &str, local_mitigation_applied: bool) -> String {
+    match (signature, local_mitigation_applied) {
+        ("persistent_gateway_and_anchor_spike_post_remediation", true) => {
             "Lonjakan latensi pada router rumah dan server game tetap terjadi setelah mitigasi lokal."
                 .to_string()
         }
-        "persistent_anchor_spike_gt2x_no_local_hog" => {
+        ("persistent_gateway_and_anchor_spike_post_remediation", false) => {
+            "Lonjakan latensi pada router rumah dan server game belum teratasi tanpa perubahan lokal."
+                .to_string()
+        }
+        ("persistent_anchor_spike_gt2x_no_local_hog", _) => {
             "Latensi ke server game tetap tinggi (>2x baseline) tanpa aplikasi berat yang terdeteksi di PC ini."
                 .to_string()
         }
-        _ => "Gangguan latensi berulang yang belum terklasifikasi tetap berlanjut setelah mitigasi lokal."
-            .to_string(),
+        (_, true) => {
+            "Gangguan latensi berulang yang belum terklasifikasi tetap berlanjut setelah mitigasi lokal."
+                .to_string()
+        }
+        (_, false) => {
+            "Gangguan latensi berulang yang belum terklasifikasi belum teratasi tanpa perubahan lokal."
+                .to_string()
+        }
     }
 }
 
-fn verdict_event_note(verdict: &DiagnosisVerdict) -> Option<String> {
+fn verdict_event_note(
+    verdict: &DiagnosisVerdict,
+    local_mitigation_applied: bool,
+) -> Option<String> {
     match verdict {
         DiagnosisVerdict::Healthy => None,
         DiagnosisVerdict::LocalProcessCongestion { offenders } => {
@@ -1201,10 +1319,17 @@ fn verdict_event_note(verdict: &DiagnosisVerdict) -> Option<String> {
                 .take(3)
                 .map(|p| exe_basename(&p.name))
                 .collect();
-            Some(format!(
-                "Lonjakan ping dipicu trafik tinggi dari {}; mitigasi lokal diterapkan.",
-                names.join(", ")
-            ))
+            if local_mitigation_applied {
+                Some(format!(
+                    "Lonjakan ping dipicu trafik tinggi dari {}; mitigasi lokal diterapkan.",
+                    names.join(", ")
+                ))
+            } else {
+                Some(format!(
+                    "Lonjakan ping dipicu trafik tinggi dari {}; tidak ada perubahan lokal yang diterapkan.",
+                    names.join(", ")
+                ))
+            }
         }
         DiagnosisVerdict::LocalBufferbloatOrWifi { detail } => Some(detail.clone()),
         DiagnosisVerdict::AdapterConfigSuboptimal { findings } => Some(findings.join(" ")),
@@ -1215,13 +1340,13 @@ fn verdict_event_note(verdict: &DiagnosisVerdict) -> Option<String> {
             "Gangguan rute ISP terdeteksi di hop perbatasan ({border_hop_ms:.0} ms) dan tujuan ({anchor_ms:.0} ms). Tidak ada perubahan lokal yang dilakukan."
         )),
         DiagnosisVerdict::UnknownRecurringIssue { signature } => {
-            Some(humanize_unknown_signature(signature))
+            Some(humanize_unknown_signature(signature, local_mitigation_applied))
         }
     }
 }
 
-fn verdict_summary(verdict: &DiagnosisVerdict) -> String {
-    verdict_event_note(verdict)
+fn verdict_summary(verdict: &DiagnosisVerdict, local_mitigation_applied: bool) -> String {
+    verdict_event_note(verdict, local_mitigation_applied)
         .unwrap_or_else(|| "Koneksi ke server game dalam kondisi stabil.".to_string())
 }
 
@@ -1323,19 +1448,41 @@ mod tests {
         resumed: Arc<Mutex<Vec<u32>>>,
         restored_services: Arc<Mutex<usize>>,
         cleared_qos: Arc<Mutex<usize>>,
+        ping_gateway: Arc<Mutex<Option<f32>>>,
         ping_anchor: Arc<Mutex<f32>>,
         traffic: Arc<Mutex<Vec<ProcessBandwidth>>>,
+        non_elevated: Arc<Mutex<bool>>,
+        fail_list_processes: Arc<Mutex<bool>>,
+        etw_start_calls: Arc<Mutex<usize>>,
+        fail_pause_services: Arc<Mutex<bool>>,
+        fail_restore_services: Arc<Mutex<bool>>,
+        fail_apply_qos: Arc<Mutex<bool>>,
+        fail_clear_qos: Arc<Mutex<bool>>,
+        fail_lower_priority: Arc<Mutex<bool>>,
+        fail_suspend_process: Arc<Mutex<bool>>,
+        fail_resume_process: Arc<Mutex<bool>>,
     }
 
     impl ProcessEnumerator for UnitMock {
         fn list_processes(&self) -> io::Result<Vec<LiveProcessInfo>> {
+            if *self.fail_list_processes.lock().unwrap() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Other,
+                    "mock process enumeration failed",
+                ));
+            }
             Ok(self.processes.lock().unwrap().clone())
         }
     }
 
     impl NetworkProber for UnitMock {
-        fn discover_tcp_endpoints(&self, _pid: u32) -> io::Result<Vec<RemoteEndpoint>> {
-            Ok(Vec::new())
+        fn discover_tcp_endpoints(&self, pid: u32) -> io::Result<Vec<RemoteEndpoint>> {
+            Ok(vec![RemoteEndpoint {
+                pid,
+                proto: TransportProto::Tcp,
+                remote_ip: "203.0.113.55".parse().unwrap(),
+                remote_port: 443,
+            }])
         }
         fn best_interface_for(&self, _dest: IpAddr) -> io::Result<u32> {
             Ok(1)
@@ -1354,7 +1501,7 @@ mod tests {
         }
         fn ping_once(&self, dest: IpAddr, _timeout_ms: u32) -> io::Result<Option<f32>> {
             if dest == "192.168.1.1".parse::<IpAddr>().unwrap() {
-                Ok(Some(1.5))
+                Ok(Some(self.ping_gateway.lock().unwrap().unwrap_or(1.5)))
             } else if dest == "10.0.0.1".parse::<IpAddr>().unwrap() {
                 Ok(Some(8.0))
             } else if dest == "103.10.1.1".parse::<IpAddr>().unwrap() {
@@ -1385,6 +1532,7 @@ mod tests {
 
     impl EtwTrafficSource for UnitMock {
         fn start(&mut self) -> Result<(), EtwError> {
+            *self.etw_start_calls.lock().unwrap() += 1;
             Ok(())
         }
         fn snapshot_and_reset_rates(&mut self) -> Vec<ProcessBandwidth> {
@@ -1406,6 +1554,9 @@ mod tests {
             game_exe: &str,
             _throttle_exes: &[String],
         ) -> Result<QosApplyBackup, WinMutateError> {
+            if *self.fail_apply_qos.lock().unwrap() {
+                return Err(WinMutateError::AccessDenied("mock qos apply failed".to_string()));
+            }
             Ok(QosApplyBackup {
                 policy_names: vec![format!("DPing_Game_{game_exe}")],
                 previous_nla_value: Some("0".to_string()),
@@ -1416,10 +1567,16 @@ mod tests {
             _policy_names: &[String],
             _previous_nla: Option<&str>,
         ) -> Result<(), WinMutateError> {
+            if *self.fail_clear_qos.lock().unwrap() {
+                return Err(WinMutateError::AccessDenied("mock qos clear failed".to_string()));
+            }
             *self.cleared_qos.lock().unwrap() += 1;
             Ok(())
         }
         fn pause_update_services(&self) -> Result<Vec<ServiceBackup>, WinMutateError> {
+            if *self.fail_pause_services.lock().unwrap() {
+                return Err(WinMutateError::AccessDenied("mock pause failed".to_string()));
+            }
             Ok(vec![ServiceBackup {
                 name: "DoSvc".to_string(),
                 previous_state: "Running".to_string(),
@@ -1427,10 +1584,16 @@ mod tests {
             }])
         }
         fn restore_services(&self, _backups: &[ServiceBackup]) -> Result<(), WinMutateError> {
+            if *self.fail_restore_services.lock().unwrap() {
+                return Err(WinMutateError::AccessDenied("mock restore failed".to_string()));
+            }
             *self.restored_services.lock().unwrap() += 1;
             Ok(())
         }
         fn lower_process_priority(&self, _pid: u32) -> Result<(), WinMutateError> {
+            if *self.fail_lower_priority.lock().unwrap() {
+                return Err(WinMutateError::AccessDenied("mock priority failed".to_string()));
+            }
             Ok(())
         }
         fn suspend_process(
@@ -1439,6 +1602,9 @@ mod tests {
             creation_time_100ns: u64,
             name: &str,
         ) -> Result<SuspendedProcessRecord, WinMutateError> {
+            if *self.fail_suspend_process.lock().unwrap() {
+                return Err(WinMutateError::AccessDenied("mock suspend failed".to_string()));
+            }
             Ok(SuspendedProcessRecord {
                 pid,
                 creation_time_100ns,
@@ -1446,6 +1612,9 @@ mod tests {
             })
         }
         fn resume_process(&self, rec: &SuspendedProcessRecord) -> Result<(), WinMutateError> {
+            if *self.fail_resume_process.lock().unwrap() {
+                return Err(WinMutateError::AccessDenied("mock resume failed".to_string()));
+            }
             self.resumed.lock().unwrap().push(rec.pid);
             Ok(())
         }
@@ -1473,7 +1642,7 @@ mod tests {
 
     impl PrivilegeManager for UnitMock {
         fn is_elevated(&self) -> bool {
-            true
+            !*self.non_elevated.lock().unwrap()
         }
         fn install_autostart_task(&self, _exe_path: &Path) -> Result<(), WinMutateError> {
             Ok(())
@@ -1647,6 +1816,445 @@ mod tests {
             .diagnosis_summary
             .contains("persistent_anchor_spike_gt2x_no_local_hog"));
         assert!(!bundle.diagnosis_summary.is_empty());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn seed_valorant_and_onedrive(mock: &UnitMock) {
+        *mock.ping_anchor.lock().unwrap() = 22.0;
+        *mock.processes.lock().unwrap() = vec![
+            LiveProcessInfo {
+                pid: 2001,
+                creation_time_100ns: 10,
+                name: "VALORANT-Win64-Shipping.exe".to_string(),
+                exe_path: Some(r"C:\Users\Budi\Games\VALORANT-Win64-Shipping.exe".to_string()),
+            },
+            LiveProcessInfo {
+                pid: 2002,
+                creation_time_100ns: 20,
+                name: "OneDrive.exe".to_string(),
+                exe_path: None,
+            },
+        ];
+    }
+
+    #[test]
+    fn test_snapshot_save_failure_preserves_session_and_rolls_back_services_and_qos() {
+        // Subcase 1: pause_update_services succeeds, snapshot save fails -> immediate restore & session kept.
+        let root = make_temp_root("snap_fail_services");
+        let paths = resolve_data_paths(&root);
+        let mock = UnitMock::default();
+        seed_valorant_and_onedrive(&mock);
+
+        let mut engine = DpingEngine::new(
+            AppConfig::default(),
+            paths.clone(),
+            mock.clone(),
+            mock.clone(),
+            mock.clone(),
+            mock.clone(),
+            mock.clone(),
+            mock.clone(),
+        );
+        engine.startup_recover().unwrap();
+        for t in 0..3 {
+            engine.poll_tick_at(t * 1000).unwrap();
+        }
+
+        // Replace snapshot.json with a directory so save_snapshot_atomic fails reliably.
+        fs::remove_file(&paths.snapshot_path).unwrap();
+        fs::create_dir(&paths.snapshot_path).unwrap();
+
+        *mock.ping_anchor.lock().unwrap() = 140.0;
+        *mock.traffic.lock().unwrap() = vec![ProcessBandwidth {
+            pid: 2002,
+            name: "OneDrive.exe".to_string(),
+            tx_bytes_per_sec: 1_500_000,
+            rx_bytes_per_sec: 0,
+        }];
+        let err = engine
+            .poll_tick_at(3000)
+            .expect_err("snapshot save failure must return Err");
+        assert!(matches!(err, EngineError::Snapshot(_)));
+        assert_eq!(
+            engine.status_snapshot().active_game.as_deref(),
+            Some("Valorant"),
+            "active_session must be preserved on snapshot save error"
+        );
+        assert_eq!(
+            *mock.restored_services.lock().unwrap(),
+            1,
+            "paused services must be rolled back immediately on snapshot save failure"
+        );
+
+        let _ = fs::remove_dir(&paths.snapshot_path);
+        let _ = fs::remove_dir_all(&root);
+
+        // Subcase 2: apply_active_qos succeeds, snapshot save fails, immediate clear fails -> retained for shutdown_rollback.
+        let root2 = make_temp_root("snap_fail_qos");
+        let paths2 = resolve_data_paths(&root2);
+        let mock2 = UnitMock::default();
+        seed_valorant_and_onedrive(&mock2);
+        *mock2.fail_pause_services.lock().unwrap() = true;
+        *mock2.fail_clear_qos.lock().unwrap() = true;
+
+        let mut engine2 = DpingEngine::new(
+            AppConfig::default(),
+            paths2.clone(),
+            mock2.clone(),
+            mock2.clone(),
+            mock2.clone(),
+            mock2.clone(),
+            mock2.clone(),
+            mock2.clone(),
+        );
+        engine2.startup_recover().unwrap();
+        for t in 0..3 {
+            engine2.poll_tick_at(t * 1000).unwrap();
+        }
+
+        fs::remove_file(&paths2.snapshot_path).unwrap();
+        fs::create_dir(&paths2.snapshot_path).unwrap();
+
+        *mock2.ping_anchor.lock().unwrap() = 140.0;
+        *mock2.traffic.lock().unwrap() = vec![ProcessBandwidth {
+            pid: 2002,
+            name: "OneDrive.exe".to_string(),
+            tx_bytes_per_sec: 1_500_000,
+            rx_bytes_per_sec: 0,
+        }];
+        let err2 = engine2
+            .poll_tick_at(3000)
+            .expect_err("QoS snapshot save failure must return Err");
+        assert!(matches!(err2, EngineError::Snapshot(_)));
+        assert_eq!(
+            engine2.status_snapshot().active_game.as_deref(),
+            Some("Valorant"),
+            "active_session must remain alive after QoS snapshot save error"
+        );
+        assert_eq!(*mock2.cleared_qos.lock().unwrap(), 0);
+
+        // Fix filesystem and allow clear_active_qos so shutdown_rollback cleans up retained QoS state.
+        fs::remove_dir(&paths2.snapshot_path).unwrap();
+        *mock2.fail_clear_qos.lock().unwrap() = false;
+        engine2
+            .shutdown_rollback()
+            .expect("shutdown_rollback must restore retained QoS state");
+        assert_eq!(
+            *mock2.cleared_qos.lock().unwrap(),
+            1,
+            "retained QoS policy must be cleared on shutdown_rollback"
+        );
+
+        let _ = fs::remove_dir_all(&root2);
+    }
+
+    #[test]
+    fn test_limited_mode_never_sets_mitigated_yellow_or_claims_local_mitigation() {
+        let root = make_temp_root("limited_copy");
+        let paths = resolve_data_paths(&root);
+        let mock = UnitMock::default();
+        *mock.non_elevated.lock().unwrap() = true;
+        seed_valorant_and_onedrive(&mock);
+
+        let mut engine = DpingEngine::new(
+            AppConfig::default(),
+            paths,
+            mock.clone(),
+            mock.clone(),
+            mock.clone(),
+            mock.clone(),
+            mock.clone(),
+            mock.clone(),
+        );
+        engine.startup_recover().unwrap();
+        for t in 0..3 {
+            engine.poll_tick_at(t * 1000).unwrap();
+        }
+
+        // Gateway/bufferbloat spike in LimitedUserMode (triggers remediation_active without any mutation)
+        *mock.ping_gateway.lock().unwrap() = Some(75.0);
+        *mock.ping_anchor.lock().unwrap() = 140.0;
+        engine.poll_tick_at(3000).unwrap();
+        assert_eq!(
+            engine.status_snapshot().tray,
+            TrayIndicator::ExternalOrActionRed
+        );
+
+        // Latency returns to normal after 6s
+        *mock.ping_gateway.lock().unwrap() = Some(1.5);
+        *mock.ping_anchor.lock().unwrap() = 22.0;
+        for t in [4000, 6000, 9000] {
+            engine.poll_tick_at(t).unwrap();
+        }
+        assert_eq!(engine.status_snapshot().tray, TrayIndicator::GuardingGreen);
+
+        // Trigger another gateway spike that persists -> escalation must not claim local mitigation ran
+        *mock.ping_gateway.lock().unwrap() = Some(75.0);
+        *mock.ping_anchor.lock().unwrap() = 140.0;
+        engine.poll_tick_at(10_000).unwrap();
+        for t in [11_000, 13_000, 15_500] {
+            engine.poll_tick_at(t).unwrap();
+        }
+        assert_eq!(
+            engine.status_snapshot().tray,
+            TrayIndicator::ExternalOrActionRed
+        );
+
+        let report = engine.status_snapshot().latest_report.unwrap();
+        assert!(report
+            .actions_taken
+            .iter()
+            .any(|a| a == "Latensi kembali stabil."));
+        assert!(report
+            .actions_taken
+            .iter()
+            .any(|a| a.contains("tanpa perubahan lokal")));
+        for action in &report.actions_taken {
+            assert!(
+                !action.contains("setelah mitigasi lokal")
+                    && !action.contains("mitigasi lokal diterapkan"),
+                "limited mode must not claim local mitigation ran: {action}"
+            );
+        }
+        for point in &report.timeline {
+            if let Some(note) = &point.event_note {
+                assert!(
+                    !note.contains("setelah mitigasi lokal")
+                        && !note.contains("mitigasi lokal diterapkan"),
+                    "limited mode timeline must not claim local mitigation ran: {note}"
+                );
+            }
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_full_admin_zero_mutations_and_bufferbloat_never_claim_local_mitigation() {
+        // Subcase 1: FullAdmin where every mutator call fails
+        let root = make_temp_root("full_admin_noop");
+        let paths = resolve_data_paths(&root);
+        let mock = UnitMock::default();
+        seed_valorant_and_onedrive(&mock);
+        *mock.fail_pause_services.lock().unwrap() = true;
+        *mock.fail_apply_qos.lock().unwrap() = true;
+        *mock.fail_lower_priority.lock().unwrap() = true;
+        *mock.fail_suspend_process.lock().unwrap() = true;
+
+        let mut engine = DpingEngine::new(
+            AppConfig::default(),
+            paths,
+            mock.clone(),
+            mock.clone(),
+            mock.clone(),
+            mock.clone(),
+            mock.clone(),
+            mock.clone(),
+        );
+        engine.startup_recover().unwrap();
+        for t in 0..3 {
+            engine.poll_tick_at(t * 1000).unwrap();
+        }
+
+        *mock.ping_anchor.lock().unwrap() = 140.0;
+        *mock.traffic.lock().unwrap() = vec![ProcessBandwidth {
+            pid: 2002,
+            name: "OneDrive.exe".to_string(),
+            tx_bytes_per_sec: 1_500_000,
+            rx_bytes_per_sec: 0,
+        }];
+        engine.poll_tick_at(3000).unwrap();
+        assert_eq!(
+            engine.status_snapshot().tray,
+            TrayIndicator::ExternalOrActionRed,
+            "FullAdmin with zero applied mutations must not show MitigatedYellow"
+        );
+
+        // Escalate without local mutation
+        mock.traffic.lock().unwrap().clear();
+        for t in [4000, 6000, 8500] {
+            engine.poll_tick_at(t).unwrap();
+        }
+        let report = engine.status_snapshot().latest_report.unwrap();
+        for action in &report.actions_taken {
+            assert!(
+                !action.contains("setelah mitigasi lokal")
+                    && !action.contains("mitigasi lokal diterapkan"),
+                "noop FullAdmin must not claim local mitigation ran: {action}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+
+        // Subcase 2: LocalBufferbloatOrWifi (advice only, zero mutations)
+        let root2 = make_temp_root("bufferbloat_copy");
+        let paths2 = resolve_data_paths(&root2);
+        let mock2 = UnitMock::default();
+        seed_valorant_and_onedrive(&mock2);
+
+        let mut engine2 = DpingEngine::new(
+            AppConfig::default(),
+            paths2,
+            mock2.clone(),
+            mock2.clone(),
+            mock2.clone(),
+            mock2.clone(),
+            mock2.clone(),
+            mock2.clone(),
+        );
+        engine2.startup_recover().unwrap();
+        for t in 0..3 {
+            engine2.poll_tick_at(t * 1000).unwrap();
+        }
+
+        *mock2.ping_gateway.lock().unwrap() = Some(75.0);
+        *mock2.ping_anchor.lock().unwrap() = 110.0;
+        engine2.poll_tick_at(3000).unwrap();
+        assert_eq!(
+            engine2.status_snapshot().tray,
+            TrayIndicator::ExternalOrActionRed
+        );
+
+        *mock2.ping_gateway.lock().unwrap() = Some(1.5);
+        *mock2.ping_anchor.lock().unwrap() = 22.0;
+        for t in [4000, 6000, 9000] {
+            engine2.poll_tick_at(t).unwrap();
+        }
+        let report2 = engine2.status_snapshot().latest_report.unwrap();
+        assert!(report2
+            .actions_taken
+            .iter()
+            .any(|a| a == "Latensi kembali stabil."));
+        for action in &report2.actions_taken {
+            assert!(
+                !action.contains("setelah mitigasi lokal"),
+                "advice-only bufferbloat must not claim local mitigation ran: {action}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root2);
+    }
+
+    #[test]
+    fn test_shutdown_rollback_recovers_leftover_snapshot_without_starting_etw() {
+        let root = make_temp_root("shutdown_no_etw");
+        let paths = resolve_data_paths(&root);
+        let mock = UnitMock::default();
+
+        let snap = SystemSnapshot {
+            session_active: true,
+            session_id: "leftover-1".to_string(),
+            created_at_epoch_s: 1_700_000_000,
+            qos_policies_created: vec!["DPing_Game_cs2.exe".to_string()],
+            previous_nla_value: Some("0".to_string()),
+            services: vec![ServiceBackup {
+                name: "DoSvc".to_string(),
+                previous_state: "Running".to_string(),
+                previous_start_type: None,
+            }],
+            suspended_processes: vec![SuspendedProcessRecord {
+                pid: 1002,
+                creation_time_100ns: 222,
+                image_name: "OneDrive.exe".to_string(),
+            }],
+            adapter_power_tweak: None,
+            dns_backup: None,
+        };
+        save_snapshot_atomic(&paths.snapshot_path, &snap).unwrap();
+        *mock.processes.lock().unwrap() = vec![LiveProcessInfo {
+            pid: 1002,
+            creation_time_100ns: 222,
+            name: "OneDrive.exe".to_string(),
+            exe_path: None,
+        }];
+
+        let mut engine = DpingEngine::new(
+            AppConfig::default(),
+            paths.clone(),
+            mock.clone(),
+            mock.clone(),
+            mock.clone(),
+            mock.clone(),
+            mock.clone(),
+            mock.clone(),
+        );
+        engine
+            .shutdown_rollback()
+            .expect("leftover snapshot recovered on shutdown");
+
+        assert_eq!(
+            *mock.etw_start_calls.lock().unwrap(),
+            0,
+            "shutdown_rollback must never start ETW"
+        );
+        assert_eq!(*mock.resumed.lock().unwrap(), vec![1002]);
+        assert_eq!(*mock.cleared_qos.lock().unwrap(), 1);
+        assert_eq!(*mock.restored_services.lock().unwrap(), 1);
+        assert!(!paths.snapshot_path.exists());
+        assert!(engine.status_snapshot().rollback_clean);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_shutdown_rollback_errors_on_enum_failure_and_dirty_rollback() {
+        let root = make_temp_root("shutdown_errors");
+        let paths = resolve_data_paths(&root);
+        let mock = UnitMock::default();
+        seed_valorant_and_onedrive(&mock);
+
+        let mut engine = DpingEngine::new(
+            AppConfig::default(),
+            paths.clone(),
+            mock.clone(),
+            mock.clone(),
+            mock.clone(),
+            mock.clone(),
+            mock.clone(),
+            mock.clone(),
+        );
+        engine.startup_recover().unwrap();
+        for t in 0..3 {
+            engine.poll_tick_at(t * 1000).unwrap();
+        }
+        *mock.ping_anchor.lock().unwrap() = 140.0;
+        *mock.traffic.lock().unwrap() = vec![ProcessBandwidth {
+            pid: 2002,
+            name: "OneDrive.exe".to_string(),
+            tx_bytes_per_sec: 1_500_000,
+            rx_bytes_per_sec: 0,
+        }];
+        engine.poll_tick_at(3000).unwrap();
+
+        // Subcase 1: list_processes fails while suspended process 2002 is pending.
+        *mock.fail_list_processes.lock().unwrap() = true;
+        let err = engine
+            .shutdown_rollback()
+            .expect_err("shutdown_rollback must fail when process enumeration fails with suspended processes");
+        assert!(matches!(err, EngineError::ProcessEnumeration(_)));
+        assert!(!engine.status_snapshot().rollback_clean);
+        assert!(paths.snapshot_path.exists());
+
+        // Subcase 2: list_processes succeeds, but resume_process fails (!rollback_clean).
+        *mock.fail_list_processes.lock().unwrap() = false;
+        *mock.fail_resume_process.lock().unwrap() = true;
+        let err2 = engine
+            .shutdown_rollback()
+            .expect_err("shutdown_rollback must return Err when rollback is not clean");
+        assert!(matches!(err2, EngineError::Snapshot(_)));
+        assert!(!engine.status_snapshot().rollback_clean);
+        assert!(paths.snapshot_path.exists());
+
+        // Subcase 3: active_session is now None, leftover snapshot remains, restore fails -> Err and no ETW start.
+        let etw_before = *mock.etw_start_calls.lock().unwrap();
+        let err3 = engine
+            .shutdown_rollback()
+            .expect_err("leftover snapshot failure on shutdown must return Err");
+        assert!(matches!(err3, EngineError::Snapshot(_)));
+        assert!(!engine.status_snapshot().rollback_clean);
+        assert_eq!(*mock.etw_start_calls.lock().unwrap(), etw_before);
+        assert!(paths.snapshot_path.exists());
 
         let _ = fs::remove_dir_all(&root);
     }
