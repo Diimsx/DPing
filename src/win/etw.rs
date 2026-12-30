@@ -1,9 +1,9 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::mem::size_of;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, WIN32_ERROR};
 use windows::Win32::System::Diagnostics::Etw::{
@@ -27,6 +27,8 @@ const KERNEL_NETWORK_PROVIDER_GUID: GUID =
 const SESSION_NAME: &str = "DPingKernelNetworkTrace";
 const TRACE_LEVEL_INFORMATION: u8 = 4;
 const MAX_RECENT_UDP_PER_PID: usize = 64;
+const UDP_FLOW_ACTIVE_WINDOW: Duration = Duration::from_secs(10);
+const UDP_FLOW_PRUNE_AGE: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ParsedNetworkEvent {
@@ -44,10 +46,17 @@ struct PidCounters {
     rx_bytes: u64,
 }
 
+#[derive(Debug, Clone)]
+struct UdpFlowStats {
+    bytes: u64,
+    packets: u64,
+    last_seen: Instant,
+}
+
 #[derive(Debug)]
 struct EtwAccumulator {
     counters: HashMap<u32, PidCounters>,
-    recent_udp: HashMap<u32, VecDeque<RemoteEndpoint>>,
+    udp_flows: HashMap<(u32, IpAddr, u16), UdpFlowStats>,
     last_snapshot: Instant,
 }
 
@@ -55,10 +64,87 @@ impl Default for EtwAccumulator {
     fn default() -> Self {
         Self {
             counters: HashMap::new(),
-            recent_udp: HashMap::new(),
+            udp_flows: HashMap::new(),
             last_snapshot: Instant::now(),
         }
     }
+}
+
+fn udp_port_priority_tier(port: u16) -> u8 {
+    match port {
+        53 | 123 | 137 | 138 | 1900 | 5353 | 5355 => 0,
+        443 => 1,
+        _ => 2,
+    }
+}
+
+fn record_udp_flow(
+    flows: &mut HashMap<(u32, IpAddr, u16), UdpFlowStats>,
+    pid: u32,
+    remote_ip: IpAddr,
+    remote_port: u16,
+    byte_len: u64,
+    now: Instant,
+) {
+    if remote_port == 0 || remote_ip.is_loopback() || remote_ip.is_unspecified() {
+        return;
+    }
+    let key = (pid, remote_ip, remote_port);
+    if let Some(stats) = flows.get_mut(&key) {
+        stats.bytes = stats.bytes.saturating_add(byte_len);
+        stats.packets = stats.packets.saturating_add(1);
+        stats.last_seen = now;
+        return;
+    }
+
+    let pid_count = flows.keys().filter(|(p, _, _)| *p == pid).count();
+    if pid_count >= MAX_RECENT_UDP_PER_PID {
+        if let Some(evict_key) = flows
+            .iter()
+            .filter(|((p, _, _), _)| *p == pid)
+            .min_by_key(|(_, st)| (st.last_seen, st.bytes))
+            .map(|(k, _)| *k)
+        {
+            flows.remove(&evict_key);
+        }
+    }
+
+    flows.insert(
+        key,
+        UdpFlowStats {
+            bytes: byte_len,
+            packets: 1,
+            last_seen: now,
+        },
+    );
+}
+
+fn select_ranked_udp_endpoints(
+    flows: &HashMap<(u32, IpAddr, u16), UdpFlowStats>,
+    pid: u32,
+    now: Instant,
+    max_age: Duration,
+) -> Vec<RemoteEndpoint> {
+    let mut matched: Vec<(RemoteEndpoint, u8, u64, u64)> = flows
+        .iter()
+        .filter(|((p, _, _), st)| *p == pid && now.duration_since(st.last_seen) <= max_age)
+        .map(|((_, ip, port), st)| {
+            (
+                RemoteEndpoint {
+                    pid,
+                    proto: TransportProto::Udp,
+                    remote_ip: *ip,
+                    remote_port: *port,
+                },
+                udp_port_priority_tier(*port),
+                st.bytes,
+                st.packets,
+            )
+        })
+        .collect();
+
+    matched.sort_by(|a, b| (b.1, b.2, b.3).cmp(&(a.1, a.2, a.3)));
+    matched.into_iter().map(|(ep, _, _, _)| ep).collect()
 }
 
 /// Parses `Microsoft-Windows-Kernel-Network` TCP/UDP IPv4 and IPv6 event payloads.
@@ -251,19 +337,14 @@ unsafe extern "system" fn etw_event_record_callback(event_record: *mut EVENT_REC
         }
 
         if parsed.proto == TransportProto::Udp && parsed.remote_port != 0 {
-            let queue = guard.recent_udp.entry(parsed.pid).or_default();
-            let ep = RemoteEndpoint {
-                pid: parsed.pid,
-                proto: TransportProto::Udp,
-                remote_ip: parsed.remote_ip,
-                remote_port: parsed.remote_port,
-            };
-            if !queue.contains(&ep) {
-                if queue.len() >= MAX_RECENT_UDP_PER_PID {
-                    queue.pop_front();
-                }
-                queue.push_back(ep);
-            }
+            record_udp_flow(
+                &mut guard.udp_flows,
+                parsed.pid,
+                parsed.remote_ip,
+                parsed.remote_port,
+                parsed.byte_len,
+                Instant::now(),
+            );
         }
     }
 }
@@ -432,6 +513,9 @@ impl EtwTrafficSource for WinEtwTrafficSource {
         guard.last_snapshot = now;
 
         let drained: Vec<(u32, PidCounters)> = guard.counters.drain().collect();
+        guard
+            .udp_flows
+            .retain(|_, st| now.duration_since(st.last_seen) <= UDP_FLOW_PRUNE_AGE);
         drop(guard);
 
         let mut out = Vec::with_capacity(drained.len());
@@ -458,11 +542,7 @@ impl EtwTrafficSource for WinEtwTrafficSource {
         let Ok(guard) = self.state.lock() else {
             return Vec::new();
         };
-        guard
-            .recent_udp
-            .get(&pid)
-            .map(|q| q.iter().cloned().collect())
-            .unwrap_or_default()
+        select_ranked_udp_endpoints(&guard.udp_flows, pid, Instant::now(), UDP_FLOW_ACTIVE_WINDOW)
     }
 }
 
@@ -529,6 +609,37 @@ mod tests {
         assert!(parse_kernel_network_event(42, 1, &recv_payload[..10]).is_none());
         // Unknown event ID must return None cleanly.
         assert!(parse_kernel_network_event(999, 1, &recv_payload).is_none());
+    }
+
+    #[test]
+    fn test_udp_flow_ranking_prefers_busy_game_udp_over_dns_and_quic_443() {
+        let now = Instant::now();
+        let mut flows = HashMap::new();
+        // DNS traffic (huge bytes shouldn't beat real game port)
+        record_udp_flow(&mut flows, 42, "1.1.1.1".parse().unwrap(), 53, 500_000, now);
+        // Cloudflare QUIC/443 lobby telemetry
+        record_udp_flow(&mut flows, 42, "104.16.10.20".parse().unwrap(), 443, 250_000, now);
+        // Voice UDP (low bandwidth)
+        record_udp_flow(&mut flows, 42, "198.51.100.10".parse().unwrap(), 50000, 4_000, now);
+        // Real Valorant match server UDP (high bandwidth)
+        record_udp_flow(&mut flows, 42, "198.51.100.77".parse().unwrap(), 7001, 45_000, now);
+        // Stale flow (>10s old) must be filtered out
+        record_udp_flow(
+            &mut flows,
+            42,
+            "203.0.113.99".parse().unwrap(),
+            7002,
+            999_999,
+            now - Duration::from_secs(15),
+        );
+
+        let ranked = select_ranked_udp_endpoints(&flows, 42, now, UDP_FLOW_ACTIVE_WINDOW);
+        assert_eq!(ranked.len(), 4);
+        assert_eq!(ranked[0].remote_ip, "198.51.100.77".parse::<IpAddr>().unwrap());
+        assert_eq!(ranked[0].remote_port, 7001);
+        assert_eq!(ranked[1].remote_ip, "198.51.100.10".parse::<IpAddr>().unwrap());
+        assert_eq!(ranked[2].remote_port, 443);
+        assert_eq!(ranked[3].remote_port, 53);
     }
 
     #[test]

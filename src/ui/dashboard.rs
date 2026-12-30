@@ -49,6 +49,8 @@ pub(crate) fn render(ui: &mut egui::Ui, state: &mut DpingUiState) -> bool {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let rb_color = if status.rollback_clean {
                 Color32::from_rgb(46, 204, 113)
+            } else if status.active_game.is_some() {
+                Color32::from_rgb(100, 181, 246)
             } else {
                 Color32::from_rgb(241, 196, 15)
             };
@@ -79,8 +81,35 @@ pub(crate) fn render(ui: &mut egui::Ui, state: &mut DpingUiState) -> bool {
         metric_card(ui, "Packet Loss", &format!("{:.1}%", status.current_loss_pct));
     });
 
+    if let Some(direction) = status
+        .latest_report
+        .as_ref()
+        .and_then(|r| r.latest_bundle.as_ref())
+        .map(|b| b.traffic_direction.as_str())
+        .filter(|d| !d.is_empty())
+    {
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(format!("Target Probe (Tersanitasi): {direction}"))
+                .color(Color32::from_rgb(180, 190, 205))
+                .small(),
+        );
+    }
+
     ui.add_space(12.0);
-    ui.heading("Grafik Timeline Latensi");
+    ui.horizontal(|ui| {
+        ui.heading("Grafik Timeline Latensi");
+        if ui.small_button("Reset Zoom").clicked() {
+            state.plot_reset_pending = true;
+        }
+    });
+
+    let current_session_id = status.latest_report.as_ref().map(|r| r.session_id.clone());
+    if current_session_id != state.plot_session_id {
+        state.plot_session_id = current_session_id;
+        state.plot_had_data = false;
+        state.plot_reset_pending = true;
+    }
 
     let timeline = status
         .latest_report
@@ -88,57 +117,69 @@ pub(crate) fn render(ui: &mut egui::Ui, state: &mut DpingUiState) -> bool {
         .map(|r| r.timeline.clone())
         .unwrap_or_default();
 
-    if timeline.is_empty() {
+    let (anchor_pts, gw_pts, event_pts) = build_plot_series(&timeline);
+
+    if anchor_pts.is_empty() && gw_pts.is_empty() {
+        state.plot_had_data = false;
         ui.label(
-            RichText::new("Belum ada data sesi. Jalankan game kompetitif untuk mulai memantau.")
-                .color(Color32::GRAY),
+            RichText::new(
+                "Menunggu sampel ping pertama dari server (jalankan game & masuk ke pertandingan/Range).",
+            )
+            .color(Color32::GRAY),
         );
     } else {
-        let t0 = timeline.first().map(|p| p.timestamp_ms).unwrap_or(0) as f64;
-        let anchor_pts: Vec<[f64; 2]> = timeline
-            .iter()
-            .filter_map(|p| p.anchor_rtt_ms.map(|v| [(p.timestamp_ms as f64 - t0) / 1000.0, v as f64]))
-            .collect();
-        let gw_pts: Vec<[f64; 2]> = timeline
-            .iter()
-            .filter_map(|p| p.gateway_rtt_ms.map(|v| [(p.timestamp_ms as f64 - t0) / 1000.0, v as f64]))
-            .collect();
-        let event_pts: Vec<[f64; 2]> = timeline
-            .iter()
-            .filter(|p| p.event_note.is_some())
-            .filter_map(|p| p.anchor_rtt_ms.map(|v| [(p.timestamp_ms as f64 - t0) / 1000.0, v as f64]))
-            .collect();
+        let should_reset = state.plot_reset_pending || !state.plot_had_data;
+        state.plot_had_data = true;
+        state.plot_reset_pending = false;
 
-        Plot::new("dping_latency_plot")
+        let mut plot = Plot::new("dping_latency_plot")
             .height(250.0)
             .x_axis_label("Waktu (detik)")
             .y_axis_label("Latensi (ms)")
             .include_y(0.0)
-            .legend(Legend::default())
-            .show(ui, |plot_ui| {
-                if !anchor_pts.is_empty() {
-                    plot_ui.line(
-                        Line::new("Ping Anchor/Server", PlotPoints::from(anchor_pts))
-                            .color(Color32::from_rgb(52, 152, 219))
-                            .width(2.0),
-                    );
-                }
-                if !gw_pts.is_empty() {
-                    plot_ui.line(
-                        Line::new("Gateway/Router", PlotPoints::from(gw_pts))
-                            .color(Color32::from_rgb(46, 204, 113))
-                            .width(1.6),
-                    );
-                }
-                if !event_pts.is_empty() {
-                    plot_ui.points(
-                        Points::new("Kejadian Spike / Mitigasi", PlotPoints::from(event_pts))
-                            .color(Color32::from_rgb(241, 196, 15))
-                            .shape(MarkerShape::Diamond)
-                            .radius(5.0),
-                    );
-                }
-            });
+            .allow_scroll(false)
+            .allow_double_click_reset(true)
+            .legend(Legend::default());
+        if should_reset {
+            plot = plot.reset();
+        }
+
+        plot.show(ui, |plot_ui| {
+            if anchor_pts.len() == 1 {
+                plot_ui.points(
+                    Points::new("Ping Anchor/Server", PlotPoints::from(anchor_pts))
+                        .color(Color32::from_rgb(52, 152, 219))
+                        .radius(4.0),
+                );
+            } else if !anchor_pts.is_empty() {
+                plot_ui.line(
+                    Line::new("Ping Anchor/Server", PlotPoints::from(anchor_pts))
+                        .color(Color32::from_rgb(52, 152, 219))
+                        .width(2.0),
+                );
+            }
+            if gw_pts.len() == 1 {
+                plot_ui.points(
+                    Points::new("Gateway/Router", PlotPoints::from(gw_pts))
+                        .color(Color32::from_rgb(46, 204, 113))
+                        .radius(3.5),
+                );
+            } else if !gw_pts.is_empty() {
+                plot_ui.line(
+                    Line::new("Gateway/Router", PlotPoints::from(gw_pts))
+                        .color(Color32::from_rgb(46, 204, 113))
+                        .width(1.6),
+                );
+            }
+            if !event_pts.is_empty() {
+                plot_ui.points(
+                    Points::new("Kejadian Spike / Mitigasi", PlotPoints::from(event_pts))
+                        .color(Color32::from_rgb(241, 196, 15))
+                        .shape(MarkerShape::Diamond)
+                        .radius(5.0),
+                );
+            }
+        });
     }
 
     ui.add_space(12.0);
@@ -164,6 +205,44 @@ pub(crate) fn render(ui: &mut egui::Ui, state: &mut DpingUiState) -> bool {
     request_elevate
 }
 
+fn build_plot_series(
+    timeline: &[crate::engine::TimelinePoint],
+) -> (Vec<[f64; 2]>, Vec<[f64; 2]>, Vec<[f64; 2]>) {
+    let valid_rtts = |v: Option<f32>| v.filter(|x| x.is_finite() && *x >= 0.0);
+    let Some(t0_ms) = timeline
+        .iter()
+        .find(|p| valid_rtts(p.anchor_rtt_ms).is_some() || valid_rtts(p.gateway_rtt_ms).is_some())
+        .map(|p| p.timestamp_ms)
+    else {
+        return (Vec::new(), Vec::new(), Vec::new());
+    };
+    let t0 = t0_ms as f64;
+
+    let anchor_pts = timeline
+        .iter()
+        .filter_map(|p| {
+            valid_rtts(p.anchor_rtt_ms)
+                .map(|v| [(p.timestamp_ms.saturating_sub(t0_ms) as f64) / 1000.0, v as f64])
+        })
+        .collect();
+    let gw_pts = timeline
+        .iter()
+        .filter_map(|p| {
+            valid_rtts(p.gateway_rtt_ms)
+                .map(|v| [(p.timestamp_ms.saturating_sub(t0_ms) as f64) / 1000.0, v as f64])
+        })
+        .collect();
+    let event_pts = timeline
+        .iter()
+        .filter(|p| p.event_note.is_some())
+        .filter_map(|p| {
+            valid_rtts(p.anchor_rtt_ms)
+                .map(|v| [(p.timestamp_ms as f64 - t0) / 1000.0, v as f64])
+        })
+        .collect();
+    (anchor_pts, gw_pts, event_pts)
+}
+
 fn metric_card(ui: &mut egui::Ui, label: &str, value: &str) {
     egui::Frame::new()
         .fill(Color32::from_rgb(36, 40, 48))
@@ -174,4 +253,48 @@ fn metric_card(ui: &mut egui::Ui, label: &str, value: &str) {
             ui.label(RichText::new(label).color(Color32::GRAY).small());
             ui.label(RichText::new(value).size(18.0).strong());
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::TimelinePoint;
+
+    #[test]
+    fn test_build_plot_series_skips_leading_nulls_and_anchors_t0_at_first_valid_sample() {
+        let timeline = vec![
+            TimelinePoint {
+                timestamp_ms: 10_000,
+                anchor_rtt_ms: None,
+                gateway_rtt_ms: None,
+                jitter_ms: 0.0,
+                loss_pct: 0.0,
+                event_note: None,
+            },
+            TimelinePoint {
+                timestamp_ms: 24_000,
+                anchor_rtt_ms: Some(27.0),
+                gateway_rtt_ms: Some(3.0),
+                jitter_ms: 0.0,
+                loss_pct: 0.0,
+                event_note: Some("switch".to_string()),
+            },
+            TimelinePoint {
+                timestamp_ms: 25_000,
+                anchor_rtt_ms: Some(29.0),
+                gateway_rtt_ms: Some(2.0),
+                jitter_ms: 2.0,
+                loss_pct: 0.0,
+                event_note: None,
+            },
+        ];
+
+        let (anchor, gw, events) = build_plot_series(&timeline);
+        assert_eq!(anchor, vec![[0.0, 27.0], [1.0, 29.0]]);
+        assert_eq!(gw, vec![[0.0, 3.0], [1.0, 2.0]]);
+        assert_eq!(events, vec![[0.0, 27.0]]);
+
+        let empty = build_plot_series(&timeline[..1]);
+        assert!(empty.0.is_empty() && empty.1.is_empty() && empty.2.is_empty());
+    }
 }

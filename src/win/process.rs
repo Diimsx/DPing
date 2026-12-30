@@ -38,6 +38,10 @@ const PROTECTED_PROCESS_NAMES: &[&str] = &[
     "vgk",
     "vgk.sys",
     "riotclientservices.exe",
+    "riot client.exe",
+    "riotclientux.exe",
+    "riotclientcrashhandler.exe",
+    "valorant.exe",
 ];
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -482,6 +486,21 @@ mod tests {
         let mutator_err_self =
             lower_process_priority_impl(std::process::id()).unwrap_err();
         assert!(matches!(mutator_err_self, WinMutateError::ProtectedProcess(_)));
+
+        let mutator_err_riot_client = lower_process_priority_impl(999_999);
+        let _ = mutator_err_riot_client;
+        assert!(
+            is_protected_process(999_999, "Riot Client.exe"),
+            "Riot Client.exe must be protected at runtime"
+        );
+        assert!(
+            is_protected_process(999_999, "RiotClientUx.exe"),
+            "RiotClientUx.exe must be protected at runtime"
+        );
+        assert!(
+            is_protected_process(999_999, "VALORANT.exe"),
+            "VALORANT.exe must be protected at runtime"
+        );
     }
 
     #[test]

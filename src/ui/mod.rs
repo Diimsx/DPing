@@ -43,6 +43,8 @@ pub fn format_status_badges(status: &EngineStatusSnapshot) -> StatusBadges {
 
     let rollback_badge = if status.rollback_clean {
         "Semua setelan kembali normal".to_string()
+    } else if status.active_game.is_some() {
+        "Sesi aktif — snapshot pemulihan siaga".to_string()
     } else {
         "Perlu pemeriksaan rollback — ada setelan sistem belum pulih".to_string()
     };
@@ -154,6 +156,9 @@ pub(crate) struct DpingUiState {
     pub latest_release: Option<ReleaseInfo>,
     pub release_status: Option<String>,
     pub checking_release: bool,
+    pub plot_reset_pending: bool,
+    pub plot_had_data: bool,
+    pub plot_session_id: Option<String>,
 }
 
 struct DpingUiApp {
@@ -189,6 +194,9 @@ impl DpingUiApp {
                 latest_release: None,
                 release_status: None,
                 checking_release: false,
+                plot_reset_pending: false,
+                plot_had_data: false,
+                plot_session_id: None,
             },
             rx,
             tx,
@@ -530,6 +538,39 @@ mod tests {
             .expect("LimitedUserMode must show banner");
         assert!(banner.contains("Mode Terbatas"));
         assert!(badges.rollback_badge.contains("Semua setelan kembali normal"));
+    }
+
+    #[test]
+    fn test_active_session_rollback_badge_is_not_alarm_warning() {
+        let active = EngineStatusSnapshot {
+            mode: EngineMode::FullAdmin,
+            tray: TrayIndicator::GuardingGreen,
+            active_game: Some("Valorant".to_string()),
+            current_ping_ms: Some(27.0),
+            current_jitter_ms: 1.5,
+            current_loss_pct: 0.0,
+            rollback_clean: false,
+            latest_report: None,
+        };
+        let active_badges = format_status_badges(&active);
+        assert!(
+            active_badges.rollback_badge.contains("Sesi aktif"),
+            "expected calm active-session badge, got: {}",
+            active_badges.rollback_badge
+        );
+
+        let idle_dirty = EngineStatusSnapshot {
+            active_game: None,
+            ..active
+        };
+        let dirty_badges = format_status_badges(&idle_dirty);
+        assert!(
+            dirty_badges
+                .rollback_badge
+                .contains("Perlu pemeriksaan rollback"),
+            "idle dirty state must still warn, got: {}",
+            dirty_badges.rollback_badge
+        );
     }
 
     #[test]

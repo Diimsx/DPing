@@ -91,6 +91,10 @@ impl Default for AppConfig {
                 "ts3client_win64.exe".to_string(),
                 "vgc.exe".to_string(),
                 "RiotClientServices.exe".to_string(),
+                "Riot Client.exe".to_string(),
+                "RiotClientUx.exe".to_string(),
+                "RiotClientCrashHandler.exe".to_string(),
+                "VALORANT.exe".to_string(),
                 "svchost.exe".to_string(),
                 "explorer.exe".to_string(),
                 "dping.exe".to_string(),
@@ -171,11 +175,22 @@ mod tests {
             .games
             .iter()
             .any(|g| g.exe_name.eq_ignore_ascii_case("VALORANT-Win64-Shipping.exe")));
-        for must_protect in ["Discord.exe", "obs64.exe", "vgc.exe", "svchost.exe"] {
-            assert!(cfg
-                .strict_safelist
-                .iter()
-                .any(|s| s.eq_ignore_ascii_case(must_protect)));
+        for must_protect in [
+            "Discord.exe",
+            "obs64.exe",
+            "vgc.exe",
+            "svchost.exe",
+            "Riot Client.exe",
+            "RiotClientUx.exe",
+            "RiotClientCrashHandler.exe",
+            "VALORANT.exe",
+        ] {
+            assert!(
+                cfg.strict_safelist
+                    .iter()
+                    .any(|s| s.eq_ignore_ascii_case(must_protect)),
+                "missing {must_protect} in strict_safelist"
+            );
         }
         assert!(!cfg.admin_log.opt_in_auto_send);
     }

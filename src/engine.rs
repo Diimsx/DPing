@@ -31,6 +31,7 @@ const SESSION_LOG_MAX_BYTES: u64 = 2 * 1024 * 1024;
 const SESSION_LOG_MAX_FILES: usize = 5;
 const MAX_RAW_LOGS: usize = 50;
 pub const MAX_TIMELINE_POINTS: usize = 1_800;
+const UDP_REFRESH_INTERVAL_MS: u64 = 3_000;
 
 /// Privilege mode under which the DPing orchestrator is operating.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -111,7 +112,12 @@ struct ActiveSessionState {
     game_pid: u32,
     game_exe_path: Option<String>,
     started_at_epoch_s: u64,
+    target_ip: Option<IpAddr>,
+    target_port: Option<u16>,
+    target_proto: Option<crate::win::TransportProto>,
+    last_endpoint_refresh_ms: u64,
     anchor_ip: Option<IpAddr>,
+    anchor_is_fallback_hop: bool,
     traffic_direction: String,
     if_index: Option<u32>,
     gateway_ip: Option<IpAddr>,
@@ -557,7 +563,12 @@ where
             game_pid: proc_info.pid,
             game_exe_path: proc_info.exe_path,
             started_at_epoch_s: epoch_s,
+            target_ip: None,
+            target_port: None,
+            target_proto: None,
+            last_endpoint_refresh_ms: 0,
             anchor_ip: None,
+            anchor_is_fallback_hop: false,
             traffic_direction: "Belum terdeteksi".to_string(),
             if_index: None,
             gateway_ip: None,
@@ -584,7 +595,7 @@ where
             process_actions: HashMap::new(),
         };
 
-        self.discover_route_for_session(&mut session);
+        self.discover_route_for_session(&mut session, 0);
         session.push_log(format!(
             "Sesi {} dimulai untuk {} (PID {})",
             session.session_id, session.game.display_name, session.game_pid
@@ -600,29 +611,44 @@ where
         Ok(())
     }
 
-    fn discover_route_for_session(&self, session: &mut ActiveSessionState) {
+    fn discover_route_for_session(&self, session: &mut ActiveSessionState, now_ms: u64) -> bool {
+        session.last_endpoint_refresh_ms = now_ms;
+
         let mut endpoint = None;
         if self.mode == EngineMode::FullAdmin && self.etw_started {
             let udp = self.etw.recent_udp_endpoints(session.game_pid);
             endpoint = select_preferred_endpoint(&udp);
         }
-        if endpoint.is_none() {
+
+        // Only fall back to TCP lobby endpoints when we do not already have a live UDP match server.
+        if endpoint.is_none() && session.target_proto != Some(crate::win::TransportProto::Udp) {
             if let Ok(tcp) = self.prober.discover_tcp_endpoints(session.game_pid) {
                 endpoint = select_preferred_endpoint(&tcp);
             }
         }
 
         let Some(ep) = endpoint else {
-            return;
+            return false;
         };
 
-        session.anchor_ip = Some(ep.remote_ip);
-        let proto_label = match ep.proto {
-            crate::win::TransportProto::Udp => "UDP",
-            crate::win::TransportProto::Tcp => "TCP",
-        };
-        session.traffic_direction =
-            format!("{}:{} ({proto_label})", ep.remote_ip, ep.remote_port);
+        // Never downgrade from a live UDP match server back to a TCP lobby endpoint.
+        if session.target_proto == Some(crate::win::TransportProto::Udp)
+            && ep.proto == crate::win::TransportProto::Tcp
+        {
+            return false;
+        }
+
+        let same_target = session.target_proto == Some(ep.proto)
+            && session.target_ip == Some(ep.remote_ip)
+            && session.target_port == Some(ep.remote_port);
+        if same_target && session.anchor_ip.is_some() {
+            return false;
+        }
+
+        let had_previous = session.target_ip.is_some();
+        session.target_proto = Some(ep.proto);
+        session.target_ip = Some(ep.remote_ip);
+        session.target_port = Some(ep.remote_port);
 
         if let Ok(if_idx) = self.prober.best_interface_for(ep.remote_ip) {
             session.if_index = Some(if_idx);
@@ -631,10 +657,78 @@ where
             }
         }
 
-        if let Ok(hops) = self.prober.bounded_traceroute(ep.remote_ip, MAX_TRACEROUTE_TTL) {
-            extract_route_hops(&hops, ep.remote_ip, session);
-            session.initial_hops = hops;
+        let hops = self
+            .prober
+            .bounded_traceroute(ep.remote_ip, MAX_TRACEROUTE_TTL)
+            .unwrap_or_default();
+        extract_route_hops(&hops, ep.remote_ip, session);
+
+        let target_replied_icmp = hops
+            .iter()
+            .any(|(_, ip, rtt)| *ip == Some(ep.remote_ip) && rtt.is_some());
+
+        if target_replied_icmp || hops.is_empty() {
+            session.anchor_ip = Some(ep.remote_ip);
+            session.anchor_is_fallback_hop = false;
+            session.traffic_direction = match ep.proto {
+                crate::win::TransportProto::Udp => {
+                    format!("{}:{} (UDP server match)", ep.remote_ip, ep.remote_port)
+                }
+                crate::win::TransportProto::Tcp => {
+                    format!(
+                        "{}:{} (TCP lobby — menunggu server match UDP)",
+                        ep.remote_ip, ep.remote_port
+                    )
+                }
+            };
+        } else if let Some((_, Some(hop_ip), _)) = hops
+            .iter()
+            .rev()
+            .find(|(ttl, ip, rtt)| *ttl >= 2 && ip.is_some() && rtt.is_some())
+        {
+            session.anchor_ip = Some(*hop_ip);
+            session.anchor_is_fallback_hop = true;
+            session.traffic_direction = match ep.proto {
+                crate::win::TransportProto::Udp => {
+                    format!(
+                        "{hop_ip} (hop perbatasan -> {}:{} UDP, server blokir ICMP)",
+                        ep.remote_ip, ep.remote_port
+                    )
+                }
+                crate::win::TransportProto::Tcp => {
+                    format!(
+                        "{hop_ip} (hop perbatasan -> {}:{} TCP lobby, server blokir ICMP)",
+                        ep.remote_ip, ep.remote_port
+                    )
+                }
+            };
+        } else {
+            session.anchor_ip = Some(ep.remote_ip);
+            session.anchor_is_fallback_hop = false;
+            session.traffic_direction = match ep.proto {
+                crate::win::TransportProto::Udp => {
+                    format!("{}:{} (UDP server match)", ep.remote_ip, ep.remote_port)
+                }
+                crate::win::TransportProto::Tcp => {
+                    format!(
+                        "{}:{} (TCP lobby — menunggu server match UDP)",
+                        ep.remote_ip, ep.remote_port
+                    )
+                }
+            };
         }
+
+        session.initial_hops = hops;
+        if had_previous {
+            session.recent_anchor_rtts.clear();
+            session.recent_loss_window.clear();
+            session.post_remediation_samples.clear();
+            session.push_log(format!(
+                "Target server diperbarui ke {}",
+                session.traffic_direction
+            ));
+        }
+        had_previous
     }
 
     fn run_live_tick(
@@ -644,8 +738,12 @@ where
     ) -> Result<(), EngineError> {
         let mut session = self.active_session.take().expect("active session must exist");
 
-        if session.anchor_ip.is_none() {
-            self.discover_route_for_session(&mut session);
+        let should_discover = session.target_ip.is_none()
+            || session.target_proto == Some(crate::win::TransportProto::Tcp)
+            || timestamp_ms.saturating_sub(session.last_endpoint_refresh_ms)
+                >= UDP_REFRESH_INTERVAL_MS;
+        if should_discover && self.discover_route_for_session(&mut session, timestamp_ms) {
+            self.analyzer = AnalyzerStateMachine::new();
         }
 
         let gateway_rtt_ms = session
@@ -1163,6 +1261,8 @@ fn is_public_ipv4(ip: IpAddr) -> bool {
                 && !v4.is_loopback()
                 && !v4.is_link_local()
                 && !v4.is_unspecified()
+                && !v4.is_multicast()
+                && !v4.is_broadcast()
                 && !cgnat
         }
         IpAddr::V6(_) => false,
@@ -1172,7 +1272,13 @@ fn is_public_ipv4(ip: IpAddr) -> bool {
 fn select_preferred_endpoint(endpoints: &[crate::win::RemoteEndpoint]) -> Option<crate::win::RemoteEndpoint> {
     endpoints
         .iter()
-        .find(|ep| is_public_ipv4(ep.remote_ip))
+        .find(|ep| ep.proto == crate::win::TransportProto::Udp && is_public_ipv4(ep.remote_ip))
+        .or_else(|| endpoints.iter().find(|ep| is_public_ipv4(ep.remote_ip)))
+        .or_else(|| {
+            endpoints
+                .iter()
+                .find(|ep| ep.proto == crate::win::TransportProto::Udp && is_non_loopback_ip(ep.remote_ip))
+        })
         .or_else(|| endpoints.iter().find(|ep| is_non_loopback_ip(ep.remote_ip)))
         .cloned()
 }
@@ -2300,6 +2406,231 @@ mod tests {
         assert!(
             encoded_len < 4 * 1024 * 1024,
             "status snapshot must stay well below 4 MiB IPC frame limit (got {encoded_len})"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_engine_upgrades_from_tcp_lobby_to_udp_match_and_falls_back_to_border_hop() {
+        #[derive(Clone)]
+        struct DynamicEndpointMock {
+            processes: Arc<Mutex<Vec<LiveProcessInfo>>>,
+            udp_endpoints: Arc<Mutex<Vec<RemoteEndpoint>>>,
+            icmp_blocked_ip: IpAddr,
+            pinged_ips: Arc<Mutex<Vec<IpAddr>>>,
+        }
+
+        impl ProcessEnumerator for DynamicEndpointMock {
+            fn list_processes(&self) -> io::Result<Vec<LiveProcessInfo>> {
+                Ok(self.processes.lock().unwrap().clone())
+            }
+        }
+        impl NetworkProber for DynamicEndpointMock {
+            fn discover_tcp_endpoints(&self, pid: u32) -> io::Result<Vec<RemoteEndpoint>> {
+                // Lobby Cloudflare TCP 443 endpoint (~7ms Jakarta edge).
+                Ok(vec![RemoteEndpoint {
+                    pid,
+                    proto: TransportProto::Tcp,
+                    remote_ip: "104.16.10.20".parse().unwrap(),
+                    remote_port: 443,
+                }])
+            }
+            fn best_interface_for(&self, _dest: IpAddr) -> io::Result<u32> {
+                Ok(1)
+            }
+            fn bounded_traceroute(
+                &self,
+                dest: IpAddr,
+                _max_ttl: u8,
+            ) -> io::Result<Vec<(u8, Option<IpAddr>, Option<f32>)>> {
+                if dest == self.icmp_blocked_ip {
+                    // Real Valorant match server drops ICMP; last responsive border hop is 162.249.72.1 at 27 ms.
+                    Ok(vec![
+                        (1, Some("192.168.100.1".parse().unwrap()), Some(2.0)),
+                        (2, Some("10.201.0.1".parse().unwrap()), Some(8.0)),
+                        (3, Some("162.249.72.1".parse().unwrap()), Some(27.0)),
+                        (4, None, None),
+                    ])
+                } else {
+                    Ok(vec![
+                        (1, Some("192.168.100.1".parse().unwrap()), Some(2.0)),
+                        (2, Some("10.201.0.1".parse().unwrap()), Some(8.0)),
+                        (3, Some(dest), Some(7.0)),
+                    ])
+                }
+            }
+            fn ping_once(&self, dest: IpAddr, _timeout_ms: u32) -> io::Result<Option<f32>> {
+                self.pinged_ips.lock().unwrap().push(dest);
+                if dest == self.icmp_blocked_ip {
+                    Ok(None)
+                } else if dest == "162.249.72.1".parse::<IpAddr>().unwrap() {
+                    Ok(Some(27.0))
+                } else if dest == "192.168.100.1".parse::<IpAddr>().unwrap() {
+                    Ok(Some(2.0))
+                } else {
+                    Ok(Some(7.0))
+                }
+            }
+        }
+        impl AdapterAuditor for DynamicEndpointMock {
+            fn audit_active_adapter(&self, _if_index: u32) -> io::Result<AdapterAudit> {
+                Ok(default_adapter_audit())
+            }
+            fn benchmark_dns(&self, _candidates: &[IpAddr]) -> Vec<(IpAddr, Option<f32>)> {
+                Vec::new()
+            }
+        }
+        impl EtwTrafficSource for DynamicEndpointMock {
+            fn start(&mut self) -> Result<(), EtwError> {
+                Ok(())
+            }
+            fn snapshot_and_reset_rates(&mut self) -> Vec<ProcessBandwidth> {
+                Vec::new()
+            }
+            fn recent_udp_endpoints(&self, _pid: u32) -> Vec<RemoteEndpoint> {
+                self.udp_endpoints.lock().unwrap().clone()
+            }
+        }
+        impl SystemMutator for DynamicEndpointMock {
+            fn apply_active_qos(
+                &self,
+                _game_exe: &str,
+                _throttle_exes: &[String],
+            ) -> Result<QosApplyBackup, WinMutateError> {
+                Ok(QosApplyBackup {
+                    policy_names: Vec::new(),
+                    previous_nla_value: None,
+                })
+            }
+            fn clear_active_qos(
+                &self,
+                _policy_names: &[String],
+                _previous_nla: Option<&str>,
+            ) -> Result<(), WinMutateError> {
+                Ok(())
+            }
+            fn pause_update_services(&self) -> Result<Vec<ServiceBackup>, WinMutateError> {
+                Ok(Vec::new())
+            }
+            fn restore_services(&self, _backups: &[ServiceBackup]) -> Result<(), WinMutateError> {
+                Ok(())
+            }
+            fn lower_process_priority(&self, _pid: u32) -> Result<(), WinMutateError> {
+                Ok(())
+            }
+            fn suspend_process(
+                &self,
+                pid: u32,
+                creation_time_100ns: u64,
+                name: &str,
+            ) -> Result<SuspendedProcessRecord, WinMutateError> {
+                Ok(SuspendedProcessRecord {
+                    pid,
+                    creation_time_100ns,
+                    image_name: name.to_string(),
+                })
+            }
+            fn resume_process(&self, _rec: &SuspendedProcessRecord) -> Result<(), WinMutateError> {
+                Ok(())
+            }
+            fn set_adapter_power_saving(
+                &self,
+                _if_luid: &str,
+                _disable: bool,
+            ) -> Result<Option<(String, String)>, WinMutateError> {
+                Ok(None)
+            }
+            fn set_adapter_dns(
+                &self,
+                if_luid: &str,
+                _dns_servers: &[IpAddr],
+            ) -> Result<DnsBackup, WinMutateError> {
+                Ok(DnsBackup {
+                    interface_luid: if_luid.to_string(),
+                    previous_ipv4_dns: Vec::new(),
+                })
+            }
+            fn restore_adapter_dns(&self, _backup: &DnsBackup) -> Result<(), WinMutateError> {
+                Ok(())
+            }
+        }
+        impl PrivilegeManager for DynamicEndpointMock {
+            fn is_elevated(&self) -> bool {
+                true
+            }
+            fn install_autostart_task(&self, _exe_path: &Path) -> Result<(), WinMutateError> {
+                Ok(())
+            }
+            fn remove_autostart_task(&self) -> Result<(), WinMutateError> {
+                Ok(())
+            }
+            fn is_autostart_installed(&self) -> bool {
+                false
+            }
+            fn dpapi_encrypt(&self, plain: &str) -> Result<String, WinMutateError> {
+                Ok(plain.to_string())
+            }
+            fn dpapi_decrypt(&self, b64: &str) -> Result<String, WinMutateError> {
+                Ok(b64.to_string())
+            }
+        }
+
+        let root = make_temp_root("udp_upgrade");
+        let paths = resolve_data_paths(&root);
+        let blocked_match_ip: IpAddr = "198.51.100.77".parse().unwrap();
+        let mock = DynamicEndpointMock {
+            processes: Arc::new(Mutex::new(vec![LiveProcessInfo {
+                pid: 3001,
+                creation_time_100ns: 100,
+                name: "VALORANT-Win64-Shipping.exe".to_string(),
+                exe_path: None,
+            }])),
+            udp_endpoints: Arc::new(Mutex::new(Vec::new())),
+            icmp_blocked_ip: blocked_match_ip,
+            pinged_ips: Arc::new(Mutex::new(Vec::new())),
+        };
+
+        let mut engine = DpingEngine::new(
+            AppConfig::default(),
+            paths,
+            mock.clone(),
+            mock.clone(),
+            mock.clone(),
+            mock.clone(),
+            mock.clone(),
+            mock.clone(),
+        );
+        engine.startup_recover().unwrap();
+
+        // Tick 0: Only TCP 443 lobby exists -> fallback 7 ms.
+        engine.poll_tick_at(0).unwrap();
+        let s0 = engine.status_snapshot();
+        assert_eq!(s0.current_ping_ms, Some(7.0));
+
+        // Player enters The Range / match -> ETW observes UDP server (ICMP blocked).
+        *mock.udp_endpoints.lock().unwrap() = vec![RemoteEndpoint {
+            pid: 3001,
+            proto: TransportProto::Udp,
+            remote_ip: blocked_match_ip,
+            remote_port: 7001,
+        }];
+        engine.poll_tick_at(1000).unwrap();
+        let s1 = engine.status_snapshot();
+        assert_eq!(
+            s1.current_ping_ms,
+            Some(27.0),
+            "engine must upgrade from TCP 443 lobby (7ms) to UDP match server border hop (27ms)"
+        );
+        let dir = s1
+            .latest_report
+            .as_ref()
+            .and_then(|r| r.latest_bundle.as_ref())
+            .map(|b| b.traffic_direction.clone())
+            .unwrap_or_default();
+        assert!(
+            dir.contains("UDP") && dir.contains("blokir ICMP"),
+            "traffic_direction must honestly report UDP border-hop fallback, got: {dir}"
         );
 
         let _ = fs::remove_dir_all(&root);
