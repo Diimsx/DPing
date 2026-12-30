@@ -1,6 +1,8 @@
 pub mod analyzer;
 pub mod config;
 pub mod engine;
+pub mod integrations;
+pub mod ipc;
 pub mod pii;
 pub mod snapshot;
 pub mod storage;
