@@ -25,12 +25,258 @@ use windows::Win32::System::Registry::{
 use windows::core::PCWSTR;
 
 use crate::pii::PiiContext;
+use crate::snapshot::LiveProcessInfo;
 
-use super::{AdapterAudit, AdapterAuditor, LinkType, read_wide_ptr, to_wide_null};
+use super::{AdapterAudit, AdapterAuditor, LinkType, exe_basename, read_wide_ptr, to_wide_null};
 
 const IF_TYPE_ETHERNET_CSMACD: u32 = 6;
+const IF_TYPE_PPP: u32 = 23;
+const IF_TYPE_PROP_VIRTUAL: u32 = 53;
 const IF_TYPE_IEEE80211: u32 = 71;
+const IF_TYPE_TUNNEL: u32 = 131;
 const IF_OPER_STATUS_UP: IF_OPER_STATUS = IF_OPER_STATUS(1);
+
+/// Default DNS servers offered by the Diagnostics DNS benchmark.
+pub const DEFAULT_DNS_CANDIDATES: &[&str] = &[
+    "1.1.1.1",
+    "1.0.0.1",
+    "9.9.9.9",
+    "8.8.8.8",
+    "8.8.4.4",
+    "208.67.222.222",
+];
+
+/// Candidate adapter metadata inspected for generic VPN / tunnel detection.
+#[derive(Debug, Clone, Copy)]
+pub struct AdapterVpnCandidate<'a> {
+    pub if_type: u32,
+    pub is_up: bool,
+    pub has_default_gateway: bool,
+    pub is_primary: bool,
+    pub friendly_name: &'a str,
+    pub description: &'a str,
+}
+
+const BUILTIN_TRANSITION_KEYWORDS: &[&str] = &[
+    "teredo",
+    "6to4",
+    "ip-https",
+    "iphttps",
+    "isatap",
+    "loopback",
+    "kernel debug",
+    "bluetooth device",
+    "wan miniport",
+];
+
+const HYPERVISOR_ADAPTER_KEYWORDS: &[&str] = &[
+    "hyper-v",
+    "vethernet",
+    "wsl",
+    "vmware",
+    "virtualbox",
+    "vboxnet",
+    "docker",
+];
+
+const VPN_ADAPTER_PHRASES: &[&str] = &[
+    "vpn",
+    "tunnel",
+    "wintun",
+    "wireguard",
+    "openvpn",
+    "tap-windows",
+    "nordlynx",
+    "nordvpn",
+    "proton",
+    "mullvad",
+    "expressvpn",
+    "surfshark",
+    "cyberghost",
+    "tailscale",
+    "softether",
+    "anyconnect",
+    "forticlient",
+    "fortinet",
+    "globalprotect",
+    "palo alto",
+    "juniper",
+    "sstp",
+    "l2tp",
+    "pptp",
+    "ikev2",
+    "zerotier",
+    "hamachi",
+    "radmin",
+    "cloudflare warp",
+    "warp",
+    "exitlag",
+    "mudfish",
+    "wtfast",
+    "gearup",
+    "lagofast",
+    "clash",
+    "sing-box",
+    "v2ray",
+    "xray",
+    "nekoray",
+    "outline",
+    "shadowsocks",
+    "kerio",
+    "netbird",
+    "ngrok",
+    "pritunl",
+    "viscosity",
+    "mysterium",
+    "windscribe",
+    "private internet access",
+    "ipvanish",
+    "hotspot shield",
+    "psiphon",
+    "lantern",
+    "playit",
+];
+
+const VPN_TOKEN_WORDS: &[&str] = &["tun", "tap", "wg", "pia", "tinc", "nebula"];
+
+const VPN_PROCESS_KEYWORDS: &[&str] = &[
+    "vpn",
+    "wireguard",
+    "wintun",
+    "tailscale",
+    "zerotier",
+    "hamachi",
+    "radmin",
+    "warp-svc",
+    "cloudflared",
+    "exitlag",
+    "mudfish",
+    "wtfast",
+    "gearup",
+    "lagofast",
+    "clash",
+    "sing-box",
+    "v2ray",
+    "xray",
+    "nekoray",
+    "shadowsocks",
+    "softether",
+    "anyconnect",
+    "forticlient",
+    "pangpa",
+    "netbird",
+    "pritunl",
+    "windscribe",
+    "surfshark",
+    "mullvad",
+    "protonvpn",
+    "nordvpn",
+    "expressvpn",
+    "psiphon",
+];
+
+fn contains_token_word(text_lower: &str, word: &str) -> bool {
+    text_lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| tok == word || (tok.starts_with(word) && tok[word.len()..].chars().all(|c| c.is_ascii_digit())))
+}
+
+/// Removes bracketed network IDs or braced GUIDs (e.g. ZeroTier `[b103a835d2af5242]`) from labels.
+pub fn sanitize_adapter_label(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut skip_close: Option<char> = None;
+    for ch in raw.chars() {
+        if let Some(close) = skip_close {
+            if ch == close {
+                skip_close = None;
+                out.push(' ');
+            }
+            continue;
+        }
+        if ch == '[' {
+            skip_close = Some(']');
+            continue;
+        }
+        if ch == '{' {
+            skip_close = Some('}');
+            continue;
+        }
+        out.push(ch);
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn matches_any_keyword(text_lower: &str, list: &[&str]) -> bool {
+    list.iter().any(|kw| text_lower.contains(kw))
+}
+
+/// Classifies whether an active network adapter looks like ANY VPN, tunnel, or virtual relay
+/// (far beyond Hamachi/Radmin/ZeroTier/WARP) using `IfType`, keywords, and secondary default routes.
+pub fn classify_vpn_or_tunnel_adapter(cand: &AdapterVpnCandidate<'_>) -> Option<String> {
+    if !cand.is_up {
+        return None;
+    }
+
+    let combined = format!("{} {}", cand.friendly_name, cand.description).to_ascii_lowercase();
+    if matches_any_keyword(&combined, BUILTIN_TRANSITION_KEYWORDS) {
+        return None;
+    }
+
+    let is_hypervisor = matches_any_keyword(&combined, HYPERVISOR_ADAPTER_KEYWORDS);
+    if is_hypervisor && !cand.has_default_gateway && !cand.is_primary {
+        return None;
+    }
+
+    let is_tunnel_type = matches!(
+        cand.if_type,
+        IF_TYPE_TUNNEL | IF_TYPE_PPP | IF_TYPE_PROP_VIRTUAL
+    );
+    let matches_phrase = matches_any_keyword(&combined, VPN_ADAPTER_PHRASES);
+    let matches_token = VPN_TOKEN_WORDS
+        .iter()
+        .any(|tok| contains_token_word(&combined, tok));
+    let is_secondary_gateway = !cand.is_primary && cand.has_default_gateway;
+
+    if !(is_tunnel_type || matches_phrase || matches_token || is_secondary_gateway) {
+        return None;
+    }
+
+    let label_src = if !cand.friendly_name.trim().is_empty() {
+        cand.friendly_name
+    } else {
+        cand.description
+    };
+    let label = sanitize_adapter_label(label_src);
+    let display = if label.is_empty() {
+        "Tunnel/VPN".to_string()
+    } else {
+        label
+    };
+
+    if cand.is_primary {
+        Some(format!("{display} (jalur game melewati VPN/tunnel!)"))
+    } else if is_secondary_gateway && !(is_tunnel_type || matches_phrase || matches_token) {
+        Some(format!("{display} (adapter virtual dengan rute default sekunder)"))
+    } else {
+        Some(format!("{display} (adapter VPN/tunnel aktif)"))
+    }
+}
+
+/// Detects running VPN, tunnel, or proxy-relay background processes passively (zero `OpenProcess`).
+pub fn detect_vpn_processes(procs: &[LiveProcessInfo]) -> Vec<String> {
+    let mut found = Vec::new();
+    for p in procs {
+        let base = exe_basename(&p.name);
+        let lower = base.to_ascii_lowercase();
+        if VPN_PROCESS_KEYWORDS.iter().any(|kw| lower.contains(kw)) {
+            let entry = format!("{base} (proses VPN/tunnel berjalan di latar belakang)");
+            if !found.iter().any(|e: &String| e.eq_ignore_ascii_case(&entry)) {
+                found.push(entry);
+            }
+        }
+    }
+    found
+}
 const NET_ADAPTER_CLASS_KEY: &str =
     r"SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}";
 
@@ -460,14 +706,15 @@ impl AdapterAuditor for WinAdapterAuditor {
         let mut cur: *const IP_ADAPTER_ADDRESSES_LH = buf.as_ptr().cast();
         let mut fallback_up: Option<*const IP_ADAPTER_ADDRESSES_LH> = None;
         let mut matched: Option<*const IP_ADAPTER_ADDRESSES_LH> = None;
+        let mut all_adapters: Vec<*const IP_ADAPTER_ADDRESSES_LH> = Vec::new();
 
         while !cur.is_null() {
             // SAFETY: `cur` walks the linked list allocated inside `buf` by `GetAdaptersAddresses`.
             let adapter = unsafe { &*cur };
+            all_adapters.push(cur);
             let v4_idx = unsafe { adapter.Anonymous1.Anonymous.IfIndex };
             if v4_idx == if_index || adapter.Ipv6IfIndex == if_index {
                 matched = Some(cur);
-                break;
             }
             if fallback_up.is_none()
                 && adapter.OperStatus == IF_OPER_STATUS_UP
@@ -484,6 +731,26 @@ impl AdapterAuditor for WinAdapterAuditor {
                 format!("network adapter with if_index {if_index} not found"),
             )
         })?;
+
+        let mut active_vpns = Vec::new();
+        for ptr in all_adapters {
+            // SAFETY: Every pointer in `all_adapters` points inside `buf`.
+            let cand_ad = unsafe { &*ptr };
+            let fname = unsafe { read_wide_ptr(cand_ad.FriendlyName.0, 260) };
+            let desc = unsafe { read_wide_ptr(cand_ad.Description.0, 260) };
+            let is_up = cand_ad.OperStatus == IF_OPER_STATUS_UP;
+            let has_gw = !cand_ad.FirstGatewayAddress.is_null();
+            if let Some(vpn_note) = classify_vpn_or_tunnel_adapter(&AdapterVpnCandidate {
+                if_type: cand_ad.IfType,
+                is_up,
+                has_default_gateway: has_gw,
+                is_primary: ptr == target_ptr,
+                friendly_name: &fname,
+                description: &desc,
+            }) {
+                push_unique_nonempty(&mut active_vpns, vpn_note);
+            }
+        }
 
         // SAFETY: `target_ptr` points to a valid `IP_ADAPTER_ADDRESSES_LH` inside `buf`.
         let adapter = unsafe { &*target_ptr };
@@ -520,10 +787,11 @@ impl AdapterAuditor for WinAdapterAuditor {
             dns_cur = dns_node.Next;
         }
 
-        let (wifi_band_ghz, signal_percent) = if link_type == LinkType::WiFi {
-            query_wifi_radio(&adapter_guid)
+        let (wifi_band_ghz, signal_percent, wifi_interface_guid) = if link_type == LinkType::WiFi {
+            let (band, sig) = query_wifi_radio(&adapter_guid);
+            (band, sig, Some(adapter_guid.clone()))
         } else {
-            (None, None)
+            (None, None, None)
         };
 
         let power_saving_enabled = query_power_saving_enabled(&adapter_guid);
@@ -544,6 +812,8 @@ impl AdapterAuditor for WinAdapterAuditor {
             power_saving_enabled,
             dns_servers,
             dns_probe_ms,
+            wifi_interface_guid,
+            active_vpns,
         })
     }
 
@@ -719,5 +989,140 @@ mod tests {
         if let Ok(host) = std::env::var("COMPUTERNAME") {
             assert_eq!(pii.hostname, host);
         }
+    }
+
+    #[test]
+    fn test_generic_vpn_tunnel_detection_beyond_four_known_apps() {
+        // Known 4 (ZeroTier with network ID sanitized!)
+        let zt = classify_vpn_or_tunnel_adapter(&AdapterVpnCandidate {
+            if_type: 6,
+            is_up: true,
+            has_default_gateway: true,
+            is_primary: false,
+            friendly_name: "ZeroTier One [b103a835d2af5242]",
+            description: "ZeroTier Virtual Port",
+        })
+        .expect("ZeroTier must be detected");
+        assert!(!zt.contains("b103a835d2af5242"), "network ID must be redacted: {zt}");
+
+        // Unknown/other VPNs & tunnel drivers by IF_TYPE, keyword, and custom stealth gateway!
+        assert!(classify_vpn_or_tunnel_adapter(&AdapterVpnCandidate {
+            if_type: 53,
+            is_up: true,
+            has_default_gateway: false,
+            is_primary: false,
+            friendly_name: "wg0",
+            description: "WireGuard Tunnel",
+        })
+        .is_some());
+
+        assert!(classify_vpn_or_tunnel_adapter(&AdapterVpnCandidate {
+            if_type: 131, // IF_TYPE_TUNNEL
+            is_up: true,
+            has_default_gateway: false,
+            is_primary: true,
+            friendly_name: "CustomGamingRoute",
+            description: "Proprietary Packet Relay",
+        })
+        .is_some_and(|s| s.contains("jalur game")));
+
+        assert!(classify_vpn_or_tunnel_adapter(&AdapterVpnCandidate {
+            if_type: 6, // disguised as Ethernet, caught by secondary default gateway!
+            is_up: true,
+            has_default_gateway: true,
+            is_primary: false,
+            friendly_name: "MyStealthNet",
+            description: "Unknown Virtual Miniport",
+        })
+        .is_some());
+
+        assert!(classify_vpn_or_tunnel_adapter(&AdapterVpnCandidate {
+            if_type: 6,
+            is_up: true,
+            has_default_gateway: false,
+            is_primary: false,
+            friendly_name: "ProtonTUN",
+            description: "ProtonVPN Windows Adapter",
+        })
+        .is_some());
+
+        // Built-in Windows transition tunnels & WSL/Hyper-V without default route must NOT spam.
+        assert!(classify_vpn_or_tunnel_adapter(&AdapterVpnCandidate {
+            if_type: 131,
+            is_up: true,
+            has_default_gateway: false,
+            is_primary: false,
+            friendly_name: "Teredo Tunneling Pseudo-Interface",
+            description: "Microsoft Teredo Tunneling Adapter",
+        })
+        .is_none());
+
+        assert!(classify_vpn_or_tunnel_adapter(&AdapterVpnCandidate {
+            if_type: 6,
+            is_up: true,
+            has_default_gateway: false,
+            is_primary: false,
+            friendly_name: "vEthernet (WSL (Hyper-V firewall))",
+            description: "Hyper-V Virtual Ethernet Adapter",
+        })
+        .is_none());
+
+        // Physical Wi-Fi & token boundary checks ("laptop" must NOT match "tap", "fortune" != "tun").
+        assert!(classify_vpn_or_tunnel_adapter(&AdapterVpnCandidate {
+            if_type: 71,
+            is_up: true,
+            has_default_gateway: true,
+            is_primary: true,
+            friendly_name: "Wi-Fi",
+            description: "Realtek RTL8852BE WiFi 6 Laptop Adapter",
+        })
+        .is_none());
+
+        // Generic VPN/tunnel process detection beyond the 4 known apps.
+        let procs = vec![
+            crate::snapshot::LiveProcessInfo {
+                pid: 1,
+                creation_time_100ns: 1,
+                name: "TurboVPNService.exe".to_string(),
+                exe_path: None,
+            },
+            crate::snapshot::LiveProcessInfo {
+                pid: 2,
+                creation_time_100ns: 1,
+                name: "ProtonVPN.Client.exe".to_string(),
+                exe_path: None,
+            },
+            crate::snapshot::LiveProcessInfo {
+                pid: 3,
+                creation_time_100ns: 1,
+                name: "sing-box.exe".to_string(),
+                exe_path: None,
+            },
+            crate::snapshot::LiveProcessInfo {
+                pid: 4,
+                creation_time_100ns: 1,
+                name: "OpenVPNService.exe".to_string(),
+                exe_path: None,
+            },
+            crate::snapshot::LiveProcessInfo {
+                pid: 5,
+                creation_time_100ns: 1,
+                name: "fortune.exe".to_string(),
+                exe_path: None,
+            },
+            crate::snapshot::LiveProcessInfo {
+                pid: 6,
+                creation_time_100ns: 1,
+                name: "Discord.exe".to_string(),
+                exe_path: None,
+            },
+        ];
+        let found = detect_vpn_processes(&procs);
+        assert!(found.iter().any(|s| s.contains("TurboVPNService.exe")));
+        assert!(found.iter().any(|s| s.contains("ProtonVPN.Client.exe")));
+        assert!(found.iter().any(|s| s.contains("sing-box.exe")));
+        assert!(found.iter().any(|s| s.contains("OpenVPNService.exe")));
+        assert!(!found.iter().any(|s| s.contains("fortune.exe")));
+        assert!(!found.iter().any(|s| s.contains("Discord.exe")));
     }
 }

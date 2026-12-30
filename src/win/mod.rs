@@ -6,7 +6,9 @@ use std::path::Path;
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 
 pub use crate::analyzer::{AdapterAudit, LinkType, ProcessBandwidth};
-pub use crate::snapshot::{DnsBackup, LiveProcessInfo, ServiceBackup, SuspendedProcessRecord};
+pub use crate::snapshot::{
+    DnsBackup, LiveProcessInfo, ServiceBackup, SuspendedProcessRecord, WifiAutoconfBackup,
+};
 
 pub mod adapter;
 pub mod etw;
@@ -158,6 +160,18 @@ pub trait SystemMutator: Send + Sync {
         dns_servers: &[IpAddr],
     ) -> Result<DnsBackup, WinMutateError>;
     fn restore_adapter_dns(&self, backup: &DnsBackup) -> Result<(), WinMutateError>;
+    /// Temporarily toggles Windows WLAN AutoConfig background scanning on the given Wi-Fi GUID.
+    fn set_wifi_autoconf(
+        &self,
+        _interface_guid: &str,
+        _enabled: bool,
+    ) -> Result<Option<WifiAutoconfBackup>, WinMutateError> {
+        Ok(None)
+    }
+    /// Restores Windows WLAN AutoConfig background scanning from a saved snapshot backup.
+    fn restore_wifi_autoconf(&self, _backup: &WifiAutoconfBackup) -> Result<(), WinMutateError> {
+        Ok(())
+    }
 }
 
 /// Privilege inspection, Task Scheduler auto-start, and DPAPI secret storage trait.

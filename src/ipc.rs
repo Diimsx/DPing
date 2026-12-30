@@ -859,6 +859,9 @@ mod tests {
             current_jitter_ms: 1.2,
             current_loss_pct: 0.0,
             rollback_clean: true,
+            wifi_scan_paused: false,
+            status_headline: "DPing — Game aktif & koneksi stabil".to_string(),
+            recommended_actions: Vec::new(),
             latest_report: None,
         }
     }

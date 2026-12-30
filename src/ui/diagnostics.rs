@@ -4,8 +4,14 @@ use crate::integrations::format_copyable_ai_prompt;
 
 use super::DpingUiState;
 
-/// Returns `true` when the user clicks the read-only AI consultation button.
-pub(crate) fn render(ui: &mut egui::Ui, state: &mut DpingUiState) -> bool {
+pub(crate) enum DiagnosticsAction {
+    None,
+    ConsultAi,
+    BenchmarkDns,
+}
+
+pub(crate) fn render(ui: &mut egui::Ui, state: &mut DpingUiState) -> DiagnosticsAction {
+    let mut action = DiagnosticsAction::None;
     ui.heading("Detail Diagnosa 4-Langkah & Konsultasi AI");
     ui.add_space(8.0);
 
@@ -20,7 +26,11 @@ pub(crate) fn render(ui: &mut egui::Ui, state: &mut DpingUiState) -> bool {
             RichText::new("Belum ada paket diagnosa tersanitasi. Mulai sesi game untuk melihat detail hop & aplikasi.")
                 .color(Color32::GRAY),
         );
-        return false;
+        ui.add_space(10.0);
+        if render_dns_benchmark(ui, state) {
+            action = DiagnosticsAction::BenchmarkDns;
+        }
+        return action;
     };
 
     egui::Frame::new()
@@ -86,6 +96,11 @@ pub(crate) fn render(ui: &mut egui::Ui, state: &mut DpingUiState) -> bool {
     }
 
     ui.add_space(12.0);
+    if render_dns_benchmark(ui, state) {
+        action = DiagnosticsAction::BenchmarkDns;
+    }
+
+    ui.add_space(12.0);
     ui.separator();
     ui.heading("Paket Diagnosa & AI Opsional (Read-Only)");
     ui.label(
@@ -140,5 +155,49 @@ pub(crate) fn render(ui: &mut egui::Ui, state: &mut DpingUiState) -> bool {
             });
     }
 
-    request_ai
+    if request_ai {
+        action = DiagnosticsAction::ConsultAi;
+    }
+    action
+}
+
+fn render_dns_benchmark(ui: &mut egui::Ui, state: &DpingUiState) -> bool {
+    ui.separator();
+    let mut clicked = false;
+    ui.horizontal(|ui| {
+        ui.heading("Benchmark DNS Lokal");
+        if ui
+            .add_enabled(!state.dns_benchmark_loading, egui::Button::new("Uji Ulang DNS"))
+            .clicked()
+        {
+            clicked = true;
+        }
+        if state.dns_benchmark_loading {
+            ui.label("Mengukur latensi UDP DNS...");
+        }
+    });
+    ui.label(
+        RichText::new("Catatan: DNS mempercepat lookup domain awal/lobby, bukan RTT paket UDP di dalam match.")
+            .color(Color32::GRAY)
+            .small(),
+    );
+    if !state.dns_benchmark.is_empty() {
+        egui::Grid::new("dns_bench_grid")
+            .striped(true)
+            .min_col_width(120.0)
+            .show(ui, |ui| {
+                ui.strong("Server DNS");
+                ui.strong("Latensi UDP");
+                ui.end_row();
+                for (server, rtt) in &state.dns_benchmark {
+                    ui.label(server);
+                    match rtt {
+                        Some(ms) => ui.label(format!("{ms:.1} ms")),
+                        None => ui.label("Timeout"),
+                    };
+                    ui.end_row();
+                }
+            });
+    }
+    clicked
 }

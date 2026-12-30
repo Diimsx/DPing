@@ -12,6 +12,10 @@ use windows::Win32::NetworkManagement::IpHelper::{
     GetInterfaceDnsSettings, SetInterfaceDnsSettings,
 };
 use windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
+use windows::Win32::NetworkManagement::WiFi::{
+    WlanCloseHandle, WlanFreeMemory, WlanOpenHandle, WlanQueryInterface, WlanSetInterface,
+    wlan_intf_opcode_autoconf_enabled,
+};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
     CoSetProxyBlanket, CoUninitialize, EOAC_NONE, RPC_C_AUTHN_LEVEL_CALL,
@@ -41,7 +45,7 @@ use super::adapter::find_adapter_class_subkey;
 use super::process::{lower_process_priority_impl, resume_process_impl, suspend_process_impl};
 use super::{
     DnsBackup, QosApplyBackup, ServiceBackup, SuspendedProcessRecord, SystemMutator,
-    WinMutateError, exe_basename, read_wide_ptr, to_wide_null,
+    WifiAutoconfBackup, WinMutateError, exe_basename, read_wide_ptr, to_wide_null,
 };
 
 const QOS_REG_KEY: &str = r"SYSTEM\CurrentControlSet\Services\Tcpip\QoS";
@@ -1129,6 +1133,112 @@ impl SystemMutator for WinSystemMutator {
         }
         Ok(())
     }
+
+    fn set_wifi_autoconf(
+        &self,
+        interface_guid: &str,
+        enabled: bool,
+    ) -> Result<Option<WifiAutoconfBackup>, WinMutateError> {
+        let guid = parse_braced_guid(interface_guid)?;
+        let mut negotiated = 0u32;
+        let mut client = windows::Win32::Foundation::HANDLE::default();
+        // SAFETY: Opens a temporary WLAN API handle closed by `WlanCloseHandle` below.
+        let open_err = unsafe { WlanOpenHandle(2, None, &mut negotiated, &mut client) };
+        if open_err != 0 {
+            return Err(map_win32_code(open_err, "WlanOpenHandle"));
+        }
+        struct WlanHandleGuard(windows::Win32::Foundation::HANDLE);
+        impl Drop for WlanHandleGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = WlanCloseHandle(self.0, None);
+                }
+            }
+        }
+        let guard = WlanHandleGuard(client);
+
+        let mut data_size = 0u32;
+        let mut data_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+        // SAFETY: Queries current WLAN AutoConfig enabled boolean (`u32`).
+        let q_err = unsafe {
+            WlanQueryInterface(
+                guard.0,
+                &guid,
+                wlan_intf_opcode_autoconf_enabled,
+                None,
+                &mut data_size,
+                &mut data_ptr,
+                None,
+            )
+        };
+        if q_err != 0 || data_ptr.is_null() || data_size < size_of::<u32>() as u32 {
+            if !data_ptr.is_null() {
+                unsafe { WlanFreeMemory(data_ptr) };
+            }
+            return Err(map_win32_code(q_err, "WlanQueryInterface(autoconf)"));
+        }
+        let prev_val = unsafe { *(data_ptr.cast::<u32>()) };
+        unsafe { WlanFreeMemory(data_ptr) };
+        let previous_enabled = prev_val != 0;
+
+        if previous_enabled == enabled {
+            return Ok(None);
+        }
+
+        let new_val: u32 = if enabled { 1 } else { 0 };
+        // SAFETY: `new_val` is a live 4-byte `BOOL` matching `wlan_intf_opcode_autoconf_enabled`.
+        let set_err = unsafe {
+            WlanSetInterface(
+                guard.0,
+                &guid,
+                wlan_intf_opcode_autoconf_enabled,
+                size_of::<u32>() as u32,
+                (&raw const new_val).cast::<core::ffi::c_void>(),
+                None,
+            )
+        };
+        if set_err != 0 {
+            return Err(map_win32_code(set_err, "WlanSetInterface(autoconf)"));
+        }
+
+        Ok(Some(WifiAutoconfBackup {
+            interface_guid: interface_guid.to_string(),
+            previous_enabled,
+        }))
+    }
+
+    fn restore_wifi_autoconf(&self, backup: &WifiAutoconfBackup) -> Result<(), WinMutateError> {
+        let _ = self.set_wifi_autoconf(&backup.interface_guid, backup.previous_enabled)?;
+        Ok(())
+    }
+}
+
+fn parse_braced_guid(raw: &str) -> Result<GUID, WinMutateError> {
+    let trimmed = raw.trim().trim_matches(|c| c == '{' || c == '}');
+    let hex_only: String = trimmed.chars().filter(|c| *c != '-').collect();
+    if hex_only.len() != 32 || !hex_only.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(WinMutateError::InvalidInput(format!(
+            "GUID adapter Wi-Fi tidak valid: {raw}"
+        )));
+    }
+    let data1 = u32::from_str_radix(&hex_only[0..8], 16)
+        .map_err(|_| WinMutateError::InvalidInput("GUID data1".to_string()))?;
+    let data2 = u16::from_str_radix(&hex_only[8..12], 16)
+        .map_err(|_| WinMutateError::InvalidInput("GUID data2".to_string()))?;
+    let data3 = u16::from_str_radix(&hex_only[12..16], 16)
+        .map_err(|_| WinMutateError::InvalidInput("GUID data3".to_string()))?;
+    let mut data4 = [0u8; 8];
+    for (i, slot) in data4.iter_mut().enumerate() {
+        let start = 16 + i * 2;
+        *slot = u8::from_str_radix(&hex_only[start..start + 2], 16)
+            .map_err(|_| WinMutateError::InvalidInput("GUID data4".to_string()))?;
+    }
+    Ok(GUID {
+        data1,
+        data2,
+        data3,
+        data4,
+    })
 }
 
 #[cfg(test)]

@@ -32,6 +32,13 @@ pub struct DnsBackup {
     pub previous_ipv4_dns: Vec<String>,
 }
 
+/// Saved Windows WLAN AutoConfig state prior to pausing Wi-Fi background scans during a match.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WifiAutoconfBackup {
+    pub interface_guid: String,
+    pub previous_enabled: bool,
+}
+
 /// Identity tuple for a suspended background process, guarding against Windows PID reuse.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SuspendedProcessRecord {
@@ -52,6 +59,8 @@ pub struct SystemSnapshot {
     pub suspended_processes: Vec<SuspendedProcessRecord>,
     pub adapter_power_tweak: Option<(String, String)>,
     pub dns_backup: Option<DnsBackup>,
+    #[serde(default)]
+    pub wifi_autoconf_backup: Option<WifiAutoconfBackup>,
 }
 
 /// Deterministic recovery actions computed from a persisted snapshot and live process table.
@@ -61,6 +70,7 @@ pub struct RecoveryPlan {
     pub skipped_recycled_pids: Vec<u32>,
     pub services_to_restore: Vec<ServiceBackup>,
     pub dns_to_restore: Option<DnsBackup>,
+    pub wifi_autoconf_to_restore: Option<WifiAutoconfBackup>,
     pub clear_qos: bool,
 }
 
@@ -173,6 +183,7 @@ pub fn plan_crash_recovery(snap: &SystemSnapshot, live: &[LiveProcessInfo]) -> R
         skipped_recycled_pids,
         services_to_restore: snap.services.clone(),
         dns_to_restore: snap.dns_backup.clone(),
+        wifi_autoconf_to_restore: snap.wifi_autoconf_backup.clone(),
         clear_qos: !snap.qos_policies_created.is_empty() || snap.previous_nla_value.is_some(),
     }
 }
@@ -225,6 +236,7 @@ mod tests {
                 interface_luid: "eth0".to_string(),
                 previous_ipv4_dns: vec!["192.168.1.1".to_string()],
             }),
+            wifi_autoconf_backup: None,
         };
 
         let live = vec![
@@ -309,6 +321,7 @@ mod tests {
             suspended_processes: vec![],
             adapter_power_tweak: Some(("eth0".to_string(), "1".to_string())),
             dns_backup: None,
+            wifi_autoconf_backup: None,
         };
 
         save_snapshot_atomic(&snap_path, &snap).expect("save snapshot");
@@ -319,5 +332,34 @@ mod tests {
         assert_eq!(load_snapshot(&snap_path), Ok(None));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_crash_recovery_plans_wifi_autoconf_restore_and_serde_backward_compat() {
+        let old_json = r#"{
+            "session_active": true,
+            "session_id": "legacy",
+            "created_at_epoch_s": 1,
+            "qos_policies_created": [],
+            "previous_nla_value": null,
+            "services": [],
+            "suspended_processes": [],
+            "adapter_power_tweak": null,
+            "dns_backup": null
+        }"#;
+        let parsed: SystemSnapshot =
+            serde_json::from_str(old_json).expect("legacy snapshot without wifi field must parse");
+        assert!(parsed.wifi_autoconf_backup.is_none());
+
+        let backup = WifiAutoconfBackup {
+            interface_guid: "{12345678-1234-1234-1234-1234567890AB}".to_string(),
+            previous_enabled: true,
+        };
+        let snap = SystemSnapshot {
+            wifi_autoconf_backup: Some(backup.clone()),
+            ..parsed
+        };
+        let plan = plan_crash_recovery(&snap, &[]);
+        assert_eq!(plan.wifi_autoconf_to_restore, Some(backup));
     }
 }

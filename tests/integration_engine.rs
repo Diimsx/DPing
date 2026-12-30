@@ -67,6 +67,8 @@ impl MockState {
                 power_saving_enabled: Some(false),
                 dns_servers: vec!["1.1.1.1".to_string()],
                 dns_probe_ms: Some(10.0),
+                wifi_interface_guid: None,
+                active_vpns: Vec::new(),
             }),
             ..Self::default()
         }

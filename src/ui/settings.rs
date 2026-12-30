@@ -30,6 +30,10 @@ pub(crate) fn render(ui: &mut egui::Ui, state: &mut DpingUiState) -> SettingsAct
     {
         action = SettingsAction::ToggleAutostart(autostart);
     }
+    ui.checkbox(
+        &mut state.config.auto_pause_wifi_scan,
+        "Jeda sementara background scan Wi-Fi (WLAN AutoConfig) saat game aktif (otomatis pulih)",
+    );
 
     ui.add_space(10.0);
     ui.separator();

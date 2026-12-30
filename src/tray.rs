@@ -322,6 +322,9 @@ fn initial_status(cfg_elevated: bool) -> EngineStatusSnapshot {
         current_jitter_ms: 0.0,
         current_loss_pct: 0.0,
         rollback_clean: true,
+        wifi_scan_paused: false,
+        status_headline: tray_tooltip(TrayIndicator::IdleGray).to_string(),
+        recommended_actions: Vec::new(),
         latest_report: None,
     }
 }

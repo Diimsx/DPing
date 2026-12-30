@@ -57,7 +57,7 @@ pub struct ProcessBandwidth {
     pub rx_bytes_per_sec: u64,
 }
 
-/// Snapshot of local adapter link, Wi-Fi radio, power-saving, and DNS health.
+/// Snapshot of local adapter link, Wi-Fi radio, power-saving, DNS, and VPN/tunnel health.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AdapterAudit {
     pub interface_name: String,
@@ -68,6 +68,10 @@ pub struct AdapterAudit {
     pub power_saving_enabled: Option<bool>,
     pub dns_servers: Vec<String>,
     pub dns_probe_ms: Option<f32>,
+    #[serde(default)]
+    pub wifi_interface_guid: Option<String>,
+    #[serde(default)]
+    pub active_vpns: Vec<String>,
 }
 
 /// Gamer-facing 4-step diagnostic verdict for the current tick or evaluation window.
@@ -534,6 +538,12 @@ fn audit_adapter(audit: &AdapterAudit) -> Vec<String> {
         }
     }
 
+    for vpn in &audit.active_vpns {
+        findings.push(format!(
+            "VPN/tunnel aktif terdeteksi: {vpn}. Nonaktifkan bila tidak dipakai saat bermain untuk menghindari rute/keepalive tambahan."
+        ));
+    }
+
     findings
 }
 
@@ -574,6 +584,8 @@ mod tests {
             power_saving_enabled: Some(false),
             dns_servers: vec!["1.1.1.1".to_string()],
             dns_probe_ms: Some(12.0),
+            wifi_interface_guid: None,
+            active_vpns: Vec::new(),
         }
     }
 
@@ -818,6 +830,8 @@ mod tests {
             power_saving_enabled: Some(true),
             dns_servers: vec!["192.168.1.1".to_string()],
             dns_probe_ms: Some(18.0),
+            wifi_interface_guid: None,
+            active_vpns: Vec::new(),
         };
 
         let decision = sm.evaluate_tick(

@@ -47,6 +47,10 @@ pub struct AdminLogConfig {
     pub endpoint_url: String,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Root persisted DPing configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppConfig {
@@ -54,6 +58,8 @@ pub struct AppConfig {
     pub strict_safelist: Vec<String>,
     pub auto_suspend_opt_in: Vec<String>,
     pub auto_start_enabled: bool,
+    #[serde(default = "default_true")]
+    pub auto_pause_wifi_scan: bool,
     pub ai: AiConfig,
     pub admin_log: AdminLogConfig,
     pub github_release_repo: String,
@@ -101,6 +107,7 @@ impl Default for AppConfig {
             ],
             auto_suspend_opt_in: vec!["OneDrive.exe".to_string()],
             auto_start_enabled: false,
+            auto_pause_wifi_scan: true,
             ai: AiConfig::default(),
             admin_log: AdminLogConfig::default(),
             github_release_repo: String::new(),

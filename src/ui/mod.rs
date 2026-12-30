@@ -18,7 +18,8 @@ use crate::integrations::{ReleaseInfo, check_latest_release};
 use crate::ipc::{DPING_PIPE_NAME, IpcRequest, IpcResponse, send_pipe_request};
 use crate::storage::DataPaths;
 use crate::tray::{is_daemon_running, load_or_default_config, save_config_atomic, tray_tooltip};
-use crate::win::to_wide_null;
+use crate::win::adapter::DEFAULT_DNS_CANDIDATES;
+use crate::win::{AdapterAuditor, WinAdapterAuditor, to_wide_null};
 
 const UI_WINDOW_TITLE: &str = "DPing — Pendamping Latensi Game";
 const STATUS_POLL_INTERVAL: Duration = Duration::from_millis(1200);
@@ -136,6 +137,7 @@ enum BgResult {
     Autostart(Result<bool, String>),
     ReleaseCheck(Result<Option<ReleaseInfo>, String>),
     ElevateResult(Result<(), String>),
+    DnsBenchResult(Vec<(String, Option<f32>)>),
 }
 
 pub(crate) struct DpingUiState {
@@ -159,6 +161,8 @@ pub(crate) struct DpingUiState {
     pub plot_reset_pending: bool,
     pub plot_had_data: bool,
     pub plot_session_id: Option<String>,
+    pub dns_benchmark: Vec<(String, Option<f32>)>,
+    pub dns_benchmark_loading: bool,
 }
 
 struct DpingUiApp {
@@ -197,6 +201,8 @@ impl DpingUiApp {
                 plot_reset_pending: false,
                 plot_had_data: false,
                 plot_session_id: None,
+                dns_benchmark: Vec::new(),
+                dns_benchmark_loading: false,
             },
             rx,
             tx,
@@ -393,8 +399,39 @@ impl DpingUiApp {
                 BgResult::ElevateResult(Err(err)) => {
                     self.state.toast = Some((err, true));
                 }
+                BgResult::DnsBenchResult(results) => {
+                    self.state.dns_benchmark_loading = false;
+                    self.state.dns_benchmark = results;
+                    self.state.toast = Some(("Benchmark DNS selesai.".to_string(), false));
+                }
             }
         }
+    }
+
+    fn trigger_dns_benchmark(&mut self) {
+        if self.state.dns_benchmark_loading {
+            return;
+        }
+        self.state.dns_benchmark_loading = true;
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let candidates: Vec<std::net::IpAddr> = DEFAULT_DNS_CANDIDATES
+                .iter()
+                .filter_map(|s| s.parse().ok())
+                .collect();
+            let mut results: Vec<(String, Option<f32>)> = WinAdapterAuditor
+                .benchmark_dns(&candidates)
+                .into_iter()
+                .map(|(ip, rtt)| (ip.to_string(), rtt))
+                .collect();
+            results.sort_by(|a, b| match (a.1, b.1) {
+                (Some(x), Some(y)) => x.total_cmp(&y),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => a.0.cmp(&b.0),
+            });
+            let _ = tx.send(BgResult::DnsBenchResult(results));
+        });
     }
 
     fn trigger_elevate_handoff(&mut self) {
@@ -467,8 +504,10 @@ impl eframe::App for DpingUiApp {
                     }
                 }
                 UiTab::Diagnostics => {
-                    if diagnostics::render(ui, &mut self.state) {
-                        self.send_ai_consult();
+                    match diagnostics::render(ui, &mut self.state) {
+                        diagnostics::DiagnosticsAction::None => {}
+                        diagnostics::DiagnosticsAction::ConsultAi => self.send_ai_consult(),
+                        diagnostics::DiagnosticsAction::BenchmarkDns => self.trigger_dns_benchmark(),
                     }
                 }
                 UiTab::Settings => {
@@ -530,6 +569,9 @@ mod tests {
             current_jitter_ms: 0.0,
             current_loss_pct: 0.0,
             rollback_clean: true,
+            wifi_scan_paused: false,
+            status_headline: String::new(),
+            recommended_actions: Vec::new(),
             latest_report: None,
         };
         let badges = format_status_badges(&snap);
@@ -550,6 +592,9 @@ mod tests {
             current_jitter_ms: 1.5,
             current_loss_pct: 0.0,
             rollback_clean: false,
+            wifi_scan_paused: false,
+            status_headline: String::new(),
+            recommended_actions: Vec::new(),
             latest_report: None,
         };
         let active_badges = format_status_badges(&active);

@@ -19,6 +19,7 @@ use crate::snapshot::{
     SnapshotLoadStatus, SuspendedProcessRecord, SystemSnapshot,
 };
 use crate::storage::{append_rotating_jsonl, DataPaths};
+use crate::win::adapter::detect_vpn_processes;
 use crate::win::{
     AdapterAuditor, EtwError, EtwTrafficSource, NetworkProber, PrivilegeManager, ProcessEnumerator,
     SystemMutator,
@@ -32,6 +33,7 @@ const SESSION_LOG_MAX_FILES: usize = 5;
 const MAX_RAW_LOGS: usize = 50;
 pub const MAX_TIMELINE_POINTS: usize = 1_800;
 const UDP_REFRESH_INTERVAL_MS: u64 = 3_000;
+const WIFI_DISCONNECT_RESTORE_TICKS: u32 = 3;
 
 /// Privilege mode under which the DPing orchestrator is operating.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,6 +73,8 @@ pub struct SessionReport {
     pub actions_taken: Vec<String>,
     pub external_fault_detected: bool,
     pub rollback_verified: bool,
+    #[serde(default)]
+    pub recommended_actions: Vec<String>,
     pub unknown_issue_ticket: Option<UnknownIssueTicket>,
     pub latest_bundle: Option<SanitizedBundle>,
 }
@@ -85,6 +89,12 @@ pub struct EngineStatusSnapshot {
     pub current_jitter_ms: f32,
     pub current_loss_pct: f32,
     pub rollback_clean: bool,
+    #[serde(default)]
+    pub wifi_scan_paused: bool,
+    #[serde(default)]
+    pub status_headline: String,
+    #[serde(default)]
+    pub recommended_actions: Vec<String>,
     pub latest_report: Option<SessionReport>,
 }
 
@@ -128,12 +138,16 @@ struct ActiveSessionState {
     snapshot: SystemSnapshot,
     services_paused: bool,
     qos_applied: bool,
+    wifi_autoconf_paused: bool,
+    gateway_lost_streak: u32,
     local_mitigation_applied: bool,
     throttled_pids: Vec<u32>,
     suspended_pids: Vec<u32>,
     post_remediation_samples: Vec<ProbeSample>,
     timeline: Vec<TimelinePoint>,
     actions_taken: Vec<String>,
+    recommended_actions: Vec<String>,
+    status_headline: String,
     external_fault_detected: bool,
     unknown_issue_ticket: Option<UnknownIssueTicket>,
     latest_bundle: Option<SanitizedBundle>,
@@ -153,6 +167,7 @@ impl ActiveSessionState {
             ended_at_epoch_s,
             timeline: self.timeline.clone(),
             actions_taken: self.actions_taken.clone(),
+            recommended_actions: self.recommended_actions.clone(),
             external_fault_detected: self.external_fault_detected,
             rollback_verified,
             unknown_issue_ticket: self.unknown_issue_ticket.clone(),
@@ -309,6 +324,25 @@ where
             current_jitter_ms: self.current_jitter_ms,
             current_loss_pct: self.current_loss_pct,
             rollback_clean: self.rollback_clean,
+            wifi_scan_paused: self
+                .active_session
+                .as_ref()
+                .is_some_and(|s| s.wifi_autoconf_paused),
+            status_headline: self
+                .active_session
+                .as_ref()
+                .map(|s| s.status_headline.clone())
+                .unwrap_or_else(|| "DPing — Siaga menunggu game aktif".to_string()),
+            recommended_actions: self
+                .active_session
+                .as_ref()
+                .map(|s| s.recommended_actions.clone())
+                .or_else(|| {
+                    self.latest_report
+                        .as_ref()
+                        .map(|r| r.recommended_actions.clone())
+                })
+                .unwrap_or_default(),
             latest_report: report,
         }
     }
@@ -400,6 +434,12 @@ where
 
                 if let Some((if_luid, _)) = &snap.adapter_power_tweak {
                     if self.mutator.set_adapter_power_saving(if_luid, false).is_err() {
+                        all_ok = false;
+                    }
+                }
+
+                if let Some(wifi_backup) = &plan.wifi_autoconf_to_restore {
+                    if self.mutator.restore_wifi_autoconf(wifi_backup).is_err() {
                         all_ok = false;
                     }
                 }
@@ -549,6 +589,7 @@ where
             suspended_processes: Vec::new(),
             adapter_power_tweak: None,
             dns_backup: None,
+            wifi_autoconf_backup: None,
         };
 
         if self.mode == EngineMode::FullAdmin {
@@ -579,12 +620,16 @@ where
             snapshot,
             services_paused: false,
             qos_applied: false,
+            wifi_autoconf_paused: false,
+            gateway_lost_streak: 0,
             local_mitigation_applied: false,
             throttled_pids: Vec::new(),
             suspended_pids: Vec::new(),
             post_remediation_samples: Vec::new(),
             timeline: Vec::new(),
             actions_taken: Vec::new(),
+            recommended_actions: Vec::new(),
+            status_headline: "DPing — Game aktif & koneksi stabil".to_string(),
             external_fault_detected: false,
             unknown_issue_ticket: None,
             latest_bundle: None,
@@ -798,6 +843,101 @@ where
             .clone()
             .unwrap_or_else(default_adapter_audit);
 
+        // Auto-pause Windows WLAN AutoConfig background scan during active matches on Wi-Fi
+        // (recorded atomically in snapshot.json and restored on exit/disconnect/crash).
+        if self.mode == EngineMode::FullAdmin
+            && self.config.auto_pause_wifi_scan
+            && !session.wifi_autoconf_paused
+            && audit.link_type == LinkType::WiFi
+        {
+            if let Some(guid) = audit.wifi_interface_guid.as_deref() {
+                if let Ok(Some(backup)) = self.mutator.set_wifi_autoconf(guid, false) {
+                    session.snapshot.wifi_autoconf_backup = Some(backup.clone());
+                    session.wifi_autoconf_paused = true;
+                    if let Err(err) =
+                        save_snapshot_atomic(&self.paths.snapshot_path, &session.snapshot)
+                    {
+                        if self.mutator.restore_wifi_autoconf(&backup).is_ok() {
+                            session.snapshot.wifi_autoconf_backup = None;
+                            session.wifi_autoconf_paused = false;
+                        }
+                        self.active_session = Some(session);
+                        return Err(EngineError::Snapshot(err.to_string()));
+                    }
+                    session.push_action_unique(
+                        "Menjeda sementara background scan Wi-Fi (WLAN AutoConfig) agar tidak memicu spike."
+                            .to_string(),
+                    );
+                }
+            }
+        }
+
+        // Safety guard: if gateway disappears for 3 consecutive ticks while Wi-Fi scan is paused,
+        // restore WLAN AutoConfig immediately so Windows can reconnect.
+        if session.wifi_autoconf_paused {
+            if gateway_lost {
+                session.gateway_lost_streak = session.gateway_lost_streak.saturating_add(1);
+                if session.gateway_lost_streak >= WIFI_DISCONNECT_RESTORE_TICKS {
+                    if let Some(backup) = session.snapshot.wifi_autoconf_backup.clone() {
+                        if self.mutator.restore_wifi_autoconf(&backup).is_ok() {
+                            session.snapshot.wifi_autoconf_backup = None;
+                            session.wifi_autoconf_paused = false;
+                            session.gateway_lost_streak = 0;
+                            let _ = save_snapshot_atomic(
+                                &self.paths.snapshot_path,
+                                &session.snapshot,
+                            );
+                            session.push_action_unique(
+                                "Memulihkan WLAN AutoConfig otomatis karena koneksi router terputus."
+                                    .to_string(),
+                            );
+                        }
+                    }
+                }
+            } else {
+                session.gateway_lost_streak = 0;
+            }
+        }
+
+        let mut recs = Vec::new();
+        for vpn in &audit.active_vpns {
+            recs.push(format!("VPN/tunnel aktif terdeteksi: {vpn}. Nonaktifkan bila tidak dipakai saat bermain."));
+        }
+        for proc_vpn in detect_vpn_processes(live_procs) {
+            if !recs.iter().any(|existing: &String| existing.contains(&proc_vpn)) {
+                recs.push(proc_vpn);
+            }
+        }
+        if audit.power_saving_enabled == Some(true) {
+            recs.push(format!(
+                "Matikan hemat daya (Power Saving / Leisure Power Save) pada adapter '{}' di Device Manager -> Advanced.",
+                audit.interface_name
+            ));
+        }
+        if audit.link_type == LinkType::WiFi {
+            if let Some(sig) = audit.signal_percent {
+                if sig < 60 {
+                    recs.push(format!(
+                        "Sinyal Wi-Fi lemah ({sig}%). Pindah lebih dekat ke router atau gunakan kabel LAN."
+                    ));
+                }
+            }
+            if let Some(ghz) = audit.wifi_band_ghz {
+                if ghz > 0.0 && ghz < 3.0 {
+                    recs.push(format!(
+                        "Wi-Fi masih di pita {ghz:.1} GHz; pindah ke 5 GHz atau kabel LAN."
+                    ));
+                }
+            }
+        }
+        if let Some(dns_ms) = audit.dns_probe_ms {
+            if dns_ms.is_finite() && dns_ms > 150.0 {
+                recs.push(format!(
+                    "Respon DNS saat ini lambat ({dns_ms:.0} ms). Cek tab Detail 4-Langkah -> Uji Ulang DNS."
+                ));
+            }
+        }
+
         let was_remediation_active = self.analyzer.remediation_active();
         let decision = self.analyzer.evaluate_tick(
             &sample,
@@ -812,6 +952,7 @@ where
                 if !self.analyzer.remediation_active() {
                     session.local_mitigation_applied = false;
                     self.tray = TrayIndicator::GuardingGreen;
+                    session.status_headline = "DPing — Game aktif & koneksi stabil".to_string();
                 }
             }
             RemediationKind::ThrottleAndPauseUpdates {
@@ -835,23 +976,50 @@ where
                     };
                     if applied || session.local_mitigation_applied {
                         self.tray = TrayIndicator::MitigatedYellow;
+                        session.status_headline =
+                            "DPing — Gangguan lokal sedang diredam".to_string();
                     } else {
                         self.tray = TrayIndicator::ExternalOrActionRed;
+                        session.status_headline =
+                            "DPing — Trafik lokal padat perlu tindakan manual".to_string();
                     }
                 } else {
                     self.tray = TrayIndicator::ExternalOrActionRed;
+                    session.status_headline =
+                        "DPing — Mode Terbatas: gangguan lokal perlu izin Admin".to_string();
                 }
             }
             RemediationKind::AdapterAndDnsAdvice => {
-                if !was_remediation_active {
-                    session.local_mitigation_applied = false;
+                if !decision.spike_detected {
+                    // Keep tray green when latency is currently healthy; surface optimization tips in dashboard.
+                    if !self.analyzer.remediation_active() {
+                        self.tray = TrayIndicator::GuardingGreen;
+                        session.status_headline =
+                            "DPing — Game aktif & koneksi stabil (ada saran optimasi lokal)"
+                                .to_string();
+                    }
+                } else {
+                    if !was_remediation_active {
+                        session.local_mitigation_applied = false;
+                    }
+                    self.tray = TrayIndicator::ExternalOrActionRed;
+                    session.status_headline = if audit.link_type == LinkType::WiFi {
+                        "DPing — Lonjakan Wi-Fi / router rumah terdeteksi".to_string()
+                    } else {
+                        "DPing — Bufferbloat / antrean router rumah terdeteksi".to_string()
+                    };
+                    if let DiagnosisVerdict::LocalBufferbloatOrWifi { detail } = &decision.verdict {
+                        recs.insert(0, detail.clone());
+                    }
                 }
-                self.tray = TrayIndicator::ExternalOrActionRed;
             }
             RemediationKind::NotifyExternalIspShift => {
                 session.external_fault_detected = true;
                 self.tray = TrayIndicator::ExternalOrActionRed;
+                session.status_headline =
+                    "DPing — Gangguan rute ISP eksternal terdeteksi".to_string();
                 if let Some(note) = verdict_event_note(&decision.verdict, false) {
+                    recs.insert(0, note.clone());
                     session.push_action_unique(note);
                 }
             }
@@ -859,9 +1027,13 @@ where
                 self.tray = TrayIndicator::ExternalOrActionRed;
                 let msg =
                     humanize_unknown_signature(signature, session.local_mitigation_applied);
+                session.status_headline =
+                    "DPing — Gangguan berulang belum teratasi".to_string();
+                recs.insert(0, msg.clone());
                 session.push_action_unique(msg);
             }
         }
+        session.recommended_actions = recs;
 
         let mut event_note =
             verdict_event_note(&decision.verdict, session.local_mitigation_applied);
@@ -1189,6 +1361,12 @@ where
                 }
             }
 
+            if let Some(wifi_backup) = &plan.wifi_autoconf_to_restore {
+                if self.mutator.restore_wifi_autoconf(wifi_backup).is_err() {
+                    rollback_ok = false;
+                }
+            }
+
             if rollback_ok {
                 if clear_snapshot(&self.paths.snapshot_path).is_err() {
                     rollback_ok = false;
@@ -1197,7 +1375,10 @@ where
         }
 
         if rollback_ok
-            && (session.services_paused || session.qos_applied || !session.suspended_pids.is_empty())
+            && (session.services_paused
+                || session.qos_applied
+                || session.wifi_autoconf_paused
+                || !session.suspended_pids.is_empty())
         {
             session.push_action_unique(
                 "Semua setelan sistem dan proses latar belakang telah dikembalikan normal."
@@ -1361,6 +1542,8 @@ fn default_adapter_audit() -> AdapterAudit {
         power_saving_enabled: None,
         dns_servers: Vec::new(),
         dns_probe_ms: None,
+        wifi_interface_guid: None,
+        active_vpns: Vec::new(),
     }
 }
 
@@ -1540,7 +1723,7 @@ mod tests {
     use std::path::Path;
     use std::sync::{Arc, Mutex};
 
-    use crate::snapshot::{DnsBackup, ServiceBackup};
+    use crate::snapshot::{DnsBackup, ServiceBackup, WifiAutoconfBackup};
     use crate::storage::resolve_data_paths;
     use crate::win::{QosApplyBackup, RemoteEndpoint, TransportProto, WinMutateError};
 
@@ -1639,6 +1822,8 @@ mod tests {
                 power_saving_enabled: Some(false),
                 dns_servers: vec!["1.1.1.1".to_string()],
                 dns_probe_ms: Some(10.0),
+                wifi_interface_guid: None,
+                active_vpns: Vec::new(),
             })
         }
         fn benchmark_dns(&self, candidates: &[IpAddr]) -> Vec<(IpAddr, Option<f32>)> {
@@ -1825,6 +2010,7 @@ mod tests {
             ],
             adapter_power_tweak: None,
             dns_backup: None,
+            wifi_autoconf_backup: None,
         };
         save_snapshot_atomic(&paths.snapshot_path, &snap).unwrap();
         *mock.processes.lock().unwrap() = vec![
@@ -2276,6 +2462,7 @@ mod tests {
             }],
             adapter_power_tweak: None,
             dns_backup: None,
+            wifi_autoconf_backup: None,
         };
         save_snapshot_atomic(&paths.snapshot_path, &snap).unwrap();
         *mock.processes.lock().unwrap() = vec![LiveProcessInfo {
@@ -2632,6 +2819,261 @@ mod tests {
             dir.contains("UDP") && dir.contains("blokir ICMP"),
             "traffic_direction must honestly report UDP border-hop fallback, got: {dir}"
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_engine_pauses_wifi_autoconf_rolls_back_and_surfaces_vpn_advice_without_false_red() {
+        #[derive(Clone, Default)]
+        struct WifiAndVpnMock {
+            processes: Arc<Mutex<Vec<LiveProcessInfo>>>,
+            gateway_rtt: Arc<Mutex<Option<f32>>>,
+            wifi_calls: Arc<Mutex<Vec<(String, bool)>>>,
+            wifi_restores: Arc<Mutex<Vec<WifiAutoconfBackup>>>,
+            wifi_paused_state: Arc<Mutex<bool>>,
+        }
+
+        impl ProcessEnumerator for WifiAndVpnMock {
+            fn list_processes(&self) -> io::Result<Vec<LiveProcessInfo>> {
+                Ok(self.processes.lock().unwrap().clone())
+            }
+        }
+        impl NetworkProber for WifiAndVpnMock {
+            fn discover_tcp_endpoints(&self, pid: u32) -> io::Result<Vec<RemoteEndpoint>> {
+                Ok(vec![RemoteEndpoint {
+                    pid,
+                    proto: TransportProto::Udp,
+                    remote_ip: "151.106.248.1".parse().unwrap(),
+                    remote_port: 7403,
+                }])
+            }
+            fn best_interface_for(&self, _dest: IpAddr) -> io::Result<u32> {
+                Ok(10)
+            }
+            fn bounded_traceroute(
+                &self,
+                dest: IpAddr,
+                _max_ttl: u8,
+            ) -> io::Result<Vec<(u8, Option<IpAddr>, Option<f32>)>> {
+                Ok(vec![
+                    (1, Some("192.168.100.1".parse().unwrap()), Some(2.0)),
+                    (2, Some(dest), Some(26.0)),
+                ])
+            }
+            fn ping_once(&self, dest: IpAddr, _timeout_ms: u32) -> io::Result<Option<f32>> {
+                if dest == "192.168.100.1".parse::<IpAddr>().unwrap() {
+                    Ok(*self.gateway_rtt.lock().unwrap())
+                } else {
+                    Ok(Some(26.0))
+                }
+            }
+        }
+        impl AdapterAuditor for WifiAndVpnMock {
+            fn audit_active_adapter(&self, _if_index: u32) -> io::Result<AdapterAudit> {
+                Ok(AdapterAudit {
+                    interface_name: "Wi-Fi".to_string(),
+                    link_type: LinkType::WiFi,
+                    wifi_band_ghz: Some(5.0),
+                    signal_percent: Some(64),
+                    link_speed_mbps: 720,
+                    power_saving_enabled: Some(true),
+                    dns_servers: vec!["1.1.1.1".to_string()],
+                    dns_probe_ms: Some(9.0),
+                    wifi_interface_guid: Some("{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}".to_string()),
+                    active_vpns: vec!["ProtonVPN Tunnel (adapter VPN/tunnel aktif)".to_string()],
+                })
+            }
+            fn benchmark_dns(&self, _candidates: &[IpAddr]) -> Vec<(IpAddr, Option<f32>)> {
+                Vec::new()
+            }
+        }
+        impl EtwTrafficSource for WifiAndVpnMock {
+            fn start(&mut self) -> Result<(), EtwError> {
+                Ok(())
+            }
+            fn snapshot_and_reset_rates(&mut self) -> Vec<ProcessBandwidth> {
+                Vec::new()
+            }
+            fn recent_udp_endpoints(&self, _pid: u32) -> Vec<RemoteEndpoint> {
+                Vec::new()
+            }
+        }
+        impl SystemMutator for WifiAndVpnMock {
+            fn apply_active_qos(
+                &self,
+                _game_exe: &str,
+                _throttle_exes: &[String],
+            ) -> Result<QosApplyBackup, WinMutateError> {
+                Ok(QosApplyBackup {
+                    policy_names: Vec::new(),
+                    previous_nla_value: None,
+                })
+            }
+            fn clear_active_qos(
+                &self,
+                _policy_names: &[String],
+                _previous_nla: Option<&str>,
+            ) -> Result<(), WinMutateError> {
+                Ok(())
+            }
+            fn pause_update_services(&self) -> Result<Vec<ServiceBackup>, WinMutateError> {
+                Ok(Vec::new())
+            }
+            fn restore_services(&self, _backups: &[ServiceBackup]) -> Result<(), WinMutateError> {
+                Ok(())
+            }
+            fn lower_process_priority(&self, _pid: u32) -> Result<(), WinMutateError> {
+                Ok(())
+            }
+            fn suspend_process(
+                &self,
+                pid: u32,
+                creation_time_100ns: u64,
+                name: &str,
+            ) -> Result<SuspendedProcessRecord, WinMutateError> {
+                Ok(SuspendedProcessRecord {
+                    pid,
+                    creation_time_100ns,
+                    image_name: name.to_string(),
+                })
+            }
+            fn resume_process(&self, _rec: &SuspendedProcessRecord) -> Result<(), WinMutateError> {
+                Ok(())
+            }
+            fn set_adapter_power_saving(
+                &self,
+                _if_luid: &str,
+                _disable: bool,
+            ) -> Result<Option<(String, String)>, WinMutateError> {
+                Ok(None)
+            }
+            fn set_adapter_dns(
+                &self,
+                if_luid: &str,
+                _dns_servers: &[IpAddr],
+            ) -> Result<DnsBackup, WinMutateError> {
+                Ok(DnsBackup {
+                    interface_luid: if_luid.to_string(),
+                    previous_ipv4_dns: Vec::new(),
+                })
+            }
+            fn restore_adapter_dns(&self, _backup: &DnsBackup) -> Result<(), WinMutateError> {
+                Ok(())
+            }
+            fn set_wifi_autoconf(
+                &self,
+                interface_guid: &str,
+                enabled: bool,
+            ) -> Result<Option<WifiAutoconfBackup>, WinMutateError> {
+                self.wifi_calls
+                    .lock()
+                    .unwrap()
+                    .push((interface_guid.to_string(), enabled));
+                let prev = !*self.wifi_paused_state.lock().unwrap();
+                *self.wifi_paused_state.lock().unwrap() = !enabled;
+                Ok(Some(WifiAutoconfBackup {
+                    interface_guid: interface_guid.to_string(),
+                    previous_enabled: prev,
+                }))
+            }
+            fn restore_wifi_autoconf(
+                &self,
+                backup: &WifiAutoconfBackup,
+            ) -> Result<(), WinMutateError> {
+                self.wifi_restores.lock().unwrap().push(backup.clone());
+                *self.wifi_paused_state.lock().unwrap() = !backup.previous_enabled;
+                Ok(())
+            }
+        }
+        impl PrivilegeManager for WifiAndVpnMock {
+            fn is_elevated(&self) -> bool {
+                true
+            }
+            fn install_autostart_task(&self, _exe_path: &Path) -> Result<(), WinMutateError> {
+                Ok(())
+            }
+            fn remove_autostart_task(&self) -> Result<(), WinMutateError> {
+                Ok(())
+            }
+            fn is_autostart_installed(&self) -> bool {
+                false
+            }
+            fn dpapi_encrypt(&self, plain: &str) -> Result<String, WinMutateError> {
+                Ok(plain.to_string())
+            }
+            fn dpapi_decrypt(&self, b64: &str) -> Result<String, WinMutateError> {
+                Ok(b64.to_string())
+            }
+        }
+
+        let root = make_temp_root("wifi_autoconf_vpn");
+        let paths = resolve_data_paths(&root);
+        let mock = WifiAndVpnMock {
+            processes: Arc::new(Mutex::new(vec![
+                LiveProcessInfo {
+                    pid: 4001,
+                    creation_time_100ns: 1,
+                    name: "VALORANT-Win64-Shipping.exe".to_string(),
+                    exe_path: None,
+                },
+                LiveProcessInfo {
+                    pid: 4002,
+                    creation_time_100ns: 1,
+                    name: "Tailscaled.exe".to_string(),
+                    exe_path: None,
+                },
+            ])),
+            gateway_rtt: Arc::new(Mutex::new(Some(2.0))),
+            ..Default::default()
+        };
+
+        let mut engine = DpingEngine::new(
+            AppConfig::default(),
+            paths.clone(),
+            mock.clone(),
+            mock.clone(),
+            mock.clone(),
+            mock.clone(),
+            mock.clone(),
+            mock.clone(),
+        );
+        engine.startup_recover().unwrap();
+        engine.poll_tick_at(0).unwrap();
+
+        let snap = engine.status_snapshot();
+        // Healthy ping + advice must stay GuardingGreen (no false red "Gangguan rute ISP")
+        assert_eq!(snap.tray, TrayIndicator::GuardingGreen);
+        assert!(snap.wifi_scan_paused);
+        assert_eq!(
+            *mock.wifi_calls.lock().unwrap(),
+            vec![("{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}".to_string(), false)]
+        );
+        assert!(
+            snap.recommended_actions
+                .iter()
+                .any(|a| a.contains("ProtonVPN")),
+            "expected VPN adapter advice, got: {:?}",
+            snap.recommended_actions
+        );
+        assert!(
+            snap.recommended_actions
+                .iter()
+                .any(|a| a.contains("Tailscaled.exe")),
+            "expected VPN process advice, got: {:?}",
+            snap.recommended_actions
+        );
+
+        // Snapshot on disk must record wifi_autoconf_backup for crash recovery.
+        let disk_snap = load_snapshot(&paths.snapshot_path).unwrap().unwrap();
+        assert!(disk_snap.wifi_autoconf_backup.is_some());
+
+        // Game exits -> WLAN AutoConfig MUST be restored!
+        mock.processes.lock().unwrap().clear();
+        engine.poll_tick_at(2000).unwrap();
+        assert_eq!(mock.wifi_restores.lock().unwrap().len(), 1);
+        assert!(engine.status_snapshot().rollback_clean);
+        assert!(!engine.status_snapshot().wifi_scan_paused);
 
         let _ = fs::remove_dir_all(&root);
     }

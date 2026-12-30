@@ -44,8 +44,14 @@ pub(crate) fn render(ui: &mut egui::Ui, state: &mut DpingUiState) -> bool {
         TrayIndicator::ExternalOrActionRed => Color32::from_rgb(231, 76, 60),
     };
 
+    let headline_text = if status.status_headline.is_empty() {
+        badges.tray_summary.clone()
+    } else {
+        status.status_headline.clone()
+    };
+
     ui.horizontal(|ui| {
-        ui.heading(RichText::new(badges.tray_summary).color(tray_color));
+        ui.heading(RichText::new(headline_text).color(tray_color));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let rb_color = if status.rollback_clean {
                 Color32::from_rgb(46, 204, 113)
@@ -55,6 +61,13 @@ pub(crate) fn render(ui: &mut egui::Ui, state: &mut DpingUiState) -> bool {
                 Color32::from_rgb(241, 196, 15)
             };
             ui.label(RichText::new(badges.rollback_badge).color(rb_color).strong());
+            if status.wifi_scan_paused {
+                ui.label(
+                    RichText::new("Scan Wi-Fi dijeda sementara")
+                        .color(Color32::from_rgb(46, 204, 113))
+                        .small(),
+                );
+            }
         });
     });
 
@@ -183,6 +196,24 @@ pub(crate) fn render(ui: &mut egui::Ui, state: &mut DpingUiState) -> bool {
     }
 
     ui.add_space(12.0);
+    if !status.recommended_actions.is_empty() {
+        egui::Frame::new()
+            .fill(Color32::from_rgb(56, 46, 22))
+            .inner_margin(10.0)
+            .corner_radius(6.0)
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new("Diagnosa & Tindakan Disarankan:")
+                        .color(Color32::from_rgb(255, 224, 130))
+                        .strong(),
+                );
+                for rec in &status.recommended_actions {
+                    ui.label(format!("• {rec}"));
+                }
+            });
+        ui.add_space(10.0);
+    }
+
     if let Some(report) = &status.latest_report {
         ui.heading(format!("Ringkasan Sesi: {}", report.game_name));
         if report.external_fault_detected {
