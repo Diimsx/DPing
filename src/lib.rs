@@ -6,4 +6,6 @@ pub mod ipc;
 pub mod pii;
 pub mod snapshot;
 pub mod storage;
+pub mod tray;
+pub mod ui;
 pub mod win;

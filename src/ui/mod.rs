@@ -1,0 +1,470 @@
+pub mod dashboard;
+pub mod diagnostics;
+pub mod settings;
+
+use std::error::Error;
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, Color32, RichText};
+use windows::core::PCWSTR;
+use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+use crate::config::AppConfig;
+use crate::engine::{EngineMode, EngineStatusSnapshot};
+use crate::integrations::{ReleaseInfo, check_latest_release};
+use crate::ipc::{DPING_PIPE_NAME, IpcRequest, IpcResponse, send_pipe_request};
+use crate::storage::DataPaths;
+use crate::tray::{load_or_default_config, save_config_atomic, tray_tooltip};
+use crate::win::to_wide_null;
+
+const UI_WINDOW_TITLE: &str = "DPing — Pendamping Latensi Game";
+const STATUS_POLL_INTERVAL: Duration = Duration::from_millis(1200);
+
+/// Formatted Indonesian status badge copy for the dashboard header.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusBadges {
+    pub mode_banner: Option<String>,
+    pub rollback_badge: String,
+    pub tray_summary: String,
+}
+
+/// Formats status banner and rollback badge copy from the latest engine snapshot.
+pub fn format_status_badges(status: &EngineStatusSnapshot) -> StatusBadges {
+    let mode_banner = match status.mode {
+        EngineMode::FullAdmin => None,
+        EngineMode::LimitedUserMode => Some(
+            "Mode Terbatas (Butuh Izin Admin untuk Analisa Penuh: ETW, atribusi per aplikasi, dan perbaikan otomatis nonaktif)."
+                .to_string(),
+        ),
+    };
+
+    let rollback_badge = if status.rollback_clean {
+        "Semua setelan kembali normal".to_string()
+    } else {
+        "Perlu pemeriksaan rollback — ada setelan sistem belum pulih".to_string()
+    };
+
+    StatusBadges {
+        mode_banner,
+        rollback_badge,
+        tray_summary: tray_tooltip(status.tray).to_string(),
+    }
+}
+
+/// Relaunches `dping.exe` with a single UAC prompt (`runas`) to enable full admin monitoring.
+pub fn relaunch_elevated() -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| format!("gagal membaca lokasi binary: {e}"))?;
+    let exe_str = exe
+        .to_str()
+        .ok_or_else(|| "path binary bukan UTF-8 valid".to_string())?;
+    let verb = to_wide_null("runas");
+    let file = to_wide_null(exe_str);
+    // SAFETY: Invokes standard Windows UAC elevation prompt for our own executable.
+    let res = unsafe {
+        ShellExecuteW(
+            None,
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(file.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (res.0 as isize) <= 32 {
+        return Err("Permintaan izin Admin dibatalkan atau gagal.".to_string());
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UiTab {
+    Dashboard,
+    Diagnostics,
+    Settings,
+}
+
+enum BgResult {
+    Status(Result<EngineStatusSnapshot, String>),
+    ConfigSaved(Result<(), String>),
+    AiReply(Result<String, String>),
+    TicketSubmitted(Result<(), String>),
+    Autostart(Result<bool, String>),
+    ReleaseCheck(Result<Option<ReleaseInfo>, String>),
+}
+
+pub(crate) struct DpingUiState {
+    pub data_paths: DataPaths,
+    pub config: AppConfig,
+    pub status: Option<EngineStatusSnapshot>,
+    pub daemon_error: Option<String>,
+    pub toast: Option<(String, bool)>,
+    pub ai_note_input: String,
+    pub ai_reply: Option<String>,
+    pub ai_loading: bool,
+    pub new_game_name: String,
+    pub new_game_exe: String,
+    pub new_game_launcher: String,
+    pub new_safelist_exe: String,
+    pub new_suspend_exe: String,
+    pub plain_ai_key_input: String,
+    pub latest_release: Option<ReleaseInfo>,
+    pub release_status: Option<String>,
+    pub checking_release: bool,
+}
+
+struct DpingUiApp {
+    tab: UiTab,
+    state: DpingUiState,
+    rx: Receiver<BgResult>,
+    tx: mpsc::Sender<BgResult>,
+    last_poll: Instant,
+    poll_in_flight: bool,
+}
+
+impl DpingUiApp {
+    fn new(data_paths: DataPaths) -> Self {
+        let config = load_or_default_config(&data_paths.config_path);
+        let (tx, rx) = mpsc::channel();
+        let mut app = Self {
+            tab: UiTab::Dashboard,
+            state: DpingUiState {
+                data_paths,
+                config,
+                status: None,
+                daemon_error: None,
+                toast: None,
+                ai_note_input: String::new(),
+                ai_reply: None,
+                ai_loading: false,
+                new_game_name: String::new(),
+                new_game_exe: String::new(),
+                new_game_launcher: String::new(),
+                new_safelist_exe: String::new(),
+                new_suspend_exe: String::new(),
+                plain_ai_key_input: String::new(),
+                latest_release: None,
+                release_status: None,
+                checking_release: false,
+            },
+            rx,
+            tx,
+            last_poll: Instant::now()
+                .checked_sub(STATUS_POLL_INTERVAL)
+                .unwrap_or_else(Instant::now),
+            poll_in_flight: false,
+        };
+        app.trigger_poll();
+        app
+    }
+
+    fn trigger_poll(&mut self) {
+        if self.poll_in_flight {
+            return;
+        }
+        self.poll_in_flight = true;
+        self.last_poll = Instant::now();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let res = match send_pipe_request(DPING_PIPE_NAME, &IpcRequest::GetStatus) {
+                Ok(IpcResponse::Status(s)) => Ok(s),
+                Ok(IpcResponse::Error(msg)) => Err(msg),
+                Ok(_) => Err("Respons daemon tidak terduga.".to_string()),
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx.send(BgResult::Status(res));
+        });
+    }
+
+    fn send_config_update(&self, cfg: AppConfig) {
+        let tx = self.tx.clone();
+        let cfg_path = self.state.data_paths.config_path.clone();
+        thread::spawn(move || {
+            let res = match send_pipe_request(DPING_PIPE_NAME, &IpcRequest::UpdateConfig(cfg.clone())) {
+                Ok(IpcResponse::ConfigUpdated) => Ok(()),
+                Ok(IpcResponse::Error(msg)) => Err(msg),
+                Ok(_) => Err("Respons tidak terduga saat menyimpan pengaturan.".to_string()),
+                Err(_) => {
+                    // Fallback: persist locally even when daemon is offline.
+                    save_config_atomic(&cfg_path, &cfg)
+                        .map_err(|e| format!("Daemon offline & gagal simpan config.json: {e}"))
+                }
+            };
+            let _ = tx.send(BgResult::ConfigSaved(res));
+        });
+    }
+
+    fn send_ai_consult(&mut self) {
+        if self.state.ai_loading {
+            return;
+        }
+        self.state.ai_loading = true;
+        let note = {
+            let t = self.state.ai_note_input.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t.to_string())
+            }
+        };
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let res = match send_pipe_request(
+                DPING_PIPE_NAME,
+                &IpcRequest::RequestAiConsult { prompt_note: note },
+            ) {
+                Ok(IpcResponse::AiReply(reply)) => Ok(reply),
+                Ok(IpcResponse::Error(msg)) => Err(msg),
+                Ok(_) => Err("Respons AI tidak valid.".to_string()),
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx.send(BgResult::AiReply(res));
+        });
+    }
+
+    fn send_admin_ticket(&self) {
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let res = match send_pipe_request(DPING_PIPE_NAME, &IpcRequest::SubmitAdminTicket) {
+                Ok(IpcResponse::TicketSubmitted) => Ok(()),
+                Ok(IpcResponse::Error(msg)) => Err(msg),
+                Ok(_) => Err("Respons pengiriman tiket tidak valid.".to_string()),
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx.send(BgResult::TicketSubmitted(res));
+        });
+    }
+
+    fn send_toggle_autostart(&self, enable: bool) {
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let res = match send_pipe_request(DPING_PIPE_NAME, &IpcRequest::ToggleAutostart(enable))
+            {
+                Ok(IpcResponse::AutostartUpdated(actual)) => Ok(actual),
+                Ok(IpcResponse::Error(msg)) => Err(msg),
+                Ok(_) => Err("Respons auto-start tidak valid.".to_string()),
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx.send(BgResult::Autostart(res));
+        });
+    }
+
+    fn trigger_release_check(&mut self) {
+        if self.state.checking_release {
+            return;
+        }
+        let repo = self.state.config.github_release_repo.trim().to_string();
+        if repo.is_empty() {
+            self.state.release_status =
+                Some("Isi repositori rilis GitHub (owner/repo) terlebih dahulu.".to_string());
+            return;
+        }
+        self.state.checking_release = true;
+        self.state.release_status = Some("Memeriksa rilis terbaru...".to_string());
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let res = check_latest_release(&repo, env!("CARGO_PKG_VERSION"))
+                .map_err(|e| e.to_string());
+            let _ = tx.send(BgResult::ReleaseCheck(res));
+        });
+    }
+
+    fn drain_bg_results(&mut self) {
+        while let Ok(msg) = self.rx.try_recv() {
+            match msg {
+                BgResult::Status(Ok(snap)) => {
+                    self.poll_in_flight = false;
+                    self.state.daemon_error = None;
+                    self.state.status = Some(snap);
+                }
+                BgResult::Status(Err(err)) => {
+                    self.poll_in_flight = false;
+                    self.state.daemon_error = Some(err);
+                }
+                BgResult::ConfigSaved(Ok(())) => {
+                    self.state.toast = Some(("Pengaturan berhasil disimpan.".to_string(), false));
+                }
+                BgResult::ConfigSaved(Err(err)) => {
+                    self.state.toast = Some((err, true));
+                }
+                BgResult::AiReply(Ok(reply)) => {
+                    self.state.ai_loading = false;
+                    self.state.ai_reply = Some(reply);
+                    self.state.toast = Some(("Analisa AI diterima.".to_string(), false));
+                }
+                BgResult::AiReply(Err(err)) => {
+                    self.state.ai_loading = false;
+                    self.state.toast = Some((err, true));
+                }
+                BgResult::TicketSubmitted(Ok(())) => {
+                    self.state.toast =
+                        Some(("Tiket tersanitasi berhasil dikirim ke admin.".to_string(), false));
+                }
+                BgResult::TicketSubmitted(Err(err)) => {
+                    self.state.toast = Some((err, true));
+                }
+                BgResult::Autostart(Ok(enabled)) => {
+                    self.state.config.auto_start_enabled = enabled;
+                    let msg = if enabled {
+                        "Auto-Start 1x Izin Admin diaktifkan."
+                    } else {
+                        "Auto-Start dinonaktifkan."
+                    };
+                    self.state.toast = Some((msg.to_string(), false));
+                }
+                BgResult::Autostart(Err(err)) => {
+                    self.state.toast = Some((err, true));
+                }
+                BgResult::ReleaseCheck(Ok(Some(info))) => {
+                    self.state.checking_release = false;
+                    self.state.release_status = Some(format!(
+                        "Versi baru tersedia: v{} ({})",
+                        info.version, info.html_url
+                    ));
+                    self.state.latest_release = Some(info);
+                }
+                BgResult::ReleaseCheck(Ok(None)) => {
+                    self.state.checking_release = false;
+                    self.state.latest_release = None;
+                    self.state.release_status =
+                        Some("Anda sudah memakai versi terbaru DPing.".to_string());
+                }
+                BgResult::ReleaseCheck(Err(err)) => {
+                    self.state.checking_release = false;
+                    self.state.release_status = Some(format!("Gagal cek rilis: {err}"));
+                }
+            }
+        }
+    }
+}
+
+impl eframe::App for DpingUiApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.drain_bg_results();
+        if self.last_poll.elapsed() >= STATUS_POLL_INTERVAL {
+            self.trigger_poll();
+        }
+        ui.ctx().request_repaint_after(Duration::from_millis(250));
+
+        egui::Panel::top("dping_top_nav").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.heading(RichText::new("DPing").strong());
+                ui.separator();
+                ui.selectable_value(&mut self.tab, UiTab::Dashboard, "Dasbor & Grafik");
+                ui.selectable_value(&mut self.tab, UiTab::Diagnostics, "Detail 4-Langkah & AI");
+                ui.selectable_value(&mut self.tab, UiTab::Settings, "Pengaturan & Log Admin");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                            .color(Color32::GRAY)
+                            .small(),
+                    );
+                });
+            });
+        });
+
+        egui::Panel::bottom("dping_bottom_bar").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if let Some((msg, is_err)) = &self.state.toast {
+                    let color = if *is_err {
+                        Color32::from_rgb(231, 76, 60)
+                    } else {
+                        Color32::from_rgb(46, 204, 113)
+                    };
+                    ui.label(RichText::new(msg).color(color));
+                } else if let Some(err) = &self.state.daemon_error {
+                    ui.label(
+                        RichText::new(format!("Layanan tray belum terjangkau: {err}"))
+                            .color(Color32::from_rgb(241, 196, 15)),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new("Mode jendela UI terpisah — menutup jendela membebaskan GPU sepenuhnya.")
+                            .color(Color32::GRAY)
+                            .small(),
+                    );
+                }
+            });
+        });
+
+        egui::CentralPanel::default().show(ui, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| match self.tab {
+                UiTab::Dashboard => {
+                    dashboard::render(ui, &mut self.state);
+                }
+                UiTab::Diagnostics => {
+                    if diagnostics::render(ui, &mut self.state) {
+                        self.send_ai_consult();
+                    }
+                }
+                UiTab::Settings => {
+                    let action = settings::render(ui, &mut self.state);
+                    match action {
+                        settings::SettingsAction::None => {}
+                        settings::SettingsAction::SaveConfig => {
+                            self.send_config_update(self.state.config.clone());
+                        }
+                        settings::SettingsAction::ToggleAutostart(enable) => {
+                            self.send_toggle_autostart(enable);
+                        }
+                        settings::SettingsAction::SubmitAdminTicket => {
+                            self.send_admin_ticket();
+                        }
+                        settings::SettingsAction::CheckRelease => {
+                            self.trigger_release_check();
+                        }
+                    }
+                }
+            });
+        });
+    }
+}
+
+/// Opens the lazy-spawned `eframe` diagnostics & settings window communicating with the daemon.
+pub fn run_ui_window(data_paths: DataPaths) -> Result<(), Box<dyn Error>> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title(UI_WINDOW_TITLE)
+            .with_inner_size([920.0, 640.0])
+            .with_min_inner_size([720.0, 500.0]),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        UI_WINDOW_TITLE,
+        options,
+        Box::new(move |cc| {
+            cc.egui_ctx.set_visuals(egui::Visuals::dark());
+            Ok(Box::new(DpingUiApp::new(data_paths)))
+        }),
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::{EngineMode, TrayIndicator};
+
+    #[test]
+    fn test_dashboard_status_copy_shows_limited_mode_banner_and_rollback_badge() {
+        let snap = EngineStatusSnapshot {
+            mode: EngineMode::LimitedUserMode,
+            tray: TrayIndicator::IdleGray,
+            active_game: None,
+            current_ping_ms: None,
+            current_jitter_ms: 0.0,
+            current_loss_pct: 0.0,
+            rollback_clean: true,
+            latest_report: None,
+        };
+        let badges = format_status_badges(&snap);
+        let banner = badges
+            .mode_banner
+            .expect("LimitedUserMode must show banner");
+        assert!(banner.contains("Mode Terbatas"));
+        assert!(badges.rollback_badge.contains("Semua setelan kembali normal"));
+    }
+}
