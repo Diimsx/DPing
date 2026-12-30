@@ -3,19 +3,23 @@ use std::ffi::c_void;
 use std::fmt;
 use std::mem::size_of;
 
+use std::net::Ipv4Addr;
+use std::str::FromStr;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use windows::core::PCWSTR;
 use windows::Win32::Networking::WinHttp::{
     WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_ADDREQ_FLAG_REPLACE,
-    WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_QUERY_FLAG_NUMBER,
-    WINHTTP_QUERY_STATUS_CODE, WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect,
-    WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
-    WinHttpSendRequest, WinHttpSetTimeouts,
+    WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_OPTION_REDIRECT_POLICY,
+    WINHTTP_OPTION_REDIRECT_POLICY_NEVER, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+    WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
+    WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
+    WinHttpSetOption, WinHttpSetTimeouts,
 };
 
 use crate::config::{AiConfig, AiProvider};
-use crate::pii::{SanitizedBundle, UnknownIssueTicket};
+use crate::pii::{PiiContext, SanitizedBundle, UnknownIssueTicket, scrub_text};
 use crate::win::to_wide_null;
 
 const MAX_HTTP_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
@@ -194,6 +198,14 @@ fn snippet_body(bytes: &[u8], secret: Option<&str>) -> String {
     redact_secret(&capped, secret)
 }
 
+fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim();
+    if trimmed.eq_ignore_ascii_case("localhost") || trimmed == "::1" {
+        return true;
+    }
+    Ipv4Addr::from_str(trimmed).is_ok_and(|ip| ip.is_loopback())
+}
+
 fn winhttp_request(
     method: &str,
     url: &str,
@@ -201,8 +213,15 @@ fn winhttp_request(
     headers: &[(&str, &str)],
     body: Option<&[u8]>,
     secret_to_redact: Option<&str>,
+    strict_https_and_no_redirect: bool,
 ) -> Result<(u16, Vec<u8>), IntegrationError> {
     let parsed = parse_url(url)?;
+
+    if strict_https_and_no_redirect && !parsed.secure && !is_loopback_host(&parsed.host) {
+        return Err(IntegrationError::InvalidUrl(
+            "endpoint sensitif wajib menggunakan https:// kecuali host loopback lokal".to_string(),
+        ));
+    }
 
     if let Some(secret) = secret_to_redact.filter(|s| !s.is_empty()) {
         if parsed.object_path.contains(secret) {
@@ -282,6 +301,25 @@ fn winhttp_request(
         )));
     }
     let req_guard = HInternetGuard(req);
+
+    if strict_https_and_no_redirect {
+        let policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER.to_ne_bytes();
+        // SAFETY: Disables HTTP redirects so Authorization / x-goog-api-key headers and tickets
+        // are never forwarded to another host.
+        unsafe {
+            WinHttpSetOption(
+                Some(req_guard.0),
+                WINHTTP_OPTION_REDIRECT_POLICY,
+                Some(&policy),
+            )
+        }
+        .map_err(|e| {
+            IntegrationError::Transport(redact_secret(
+                &format!("WinHttpSetOption(redirect) gagal: {e}"),
+                secret_to_redact,
+            ))
+        })?;
+    }
 
     for (name, value) in headers {
         let header_line = format!("{name}: {value}\r\n");
@@ -472,12 +510,23 @@ pub fn format_copyable_ai_prompt(bundle: &SanitizedBundle) -> String {
     out
 }
 
-/// Sends a read-only diagnostic consultation request to the configured OpenAI-compatible or Gemini endpoint.
+/// Sends a read-only diagnostic consultation request using a default PII context to scrub `user_note`.
 pub fn consult_ai_readonly(
     cfg: &AiConfig,
     api_key: &str,
     bundle: &SanitizedBundle,
     user_note: Option<&str>,
+) -> Result<String, IntegrationError> {
+    consult_ai_readonly_with_pii(cfg, api_key, bundle, user_note, &PiiContext::default())
+}
+
+/// Sends a read-only diagnostic consultation request while scrubbing `user_note` against `pii`.
+pub fn consult_ai_readonly_with_pii(
+    cfg: &AiConfig,
+    api_key: &str,
+    bundle: &SanitizedBundle,
+    user_note: Option<&str>,
+    pii: &PiiContext,
 ) -> Result<String, IntegrationError> {
     let key = api_key.trim();
     if key.is_empty() {
@@ -486,7 +535,8 @@ pub fn consult_ai_readonly(
 
     let mut prompt = format_copyable_ai_prompt(bundle);
     if let Some(note) = user_note.map(str::trim).filter(|n| !n.is_empty()) {
-        prompt.push_str(&format!("\n\nCatatan tambahan pengguna: {note}"));
+        let safe_note = scrub_text(note, pii);
+        prompt.push_str(&format!("\n\nCatatan tambahan pengguna: {safe_note}"));
     }
 
     let ua = format!("DPing/{}", env!("CARGO_PKG_VERSION"));
@@ -531,6 +581,7 @@ pub fn consult_ai_readonly(
         &headers,
         Some(&body_bytes),
         Some(key),
+        true,
     )?;
     check_http_status(status, &resp_bytes, Some(key))?;
 
@@ -574,6 +625,7 @@ pub fn submit_admin_ticket(
         &headers,
         Some(&body_bytes),
         None,
+        true,
     )?;
     check_http_status(status, &resp_bytes, None)
 }
@@ -635,7 +687,7 @@ pub fn check_latest_release(
     let ua = format!("DPing/{}", current_version.trim());
     let headers = [("Accept", "application/vnd.github+json")];
 
-    let (status, resp_bytes) = winhttp_request("GET", &url, &ua, &headers, None, None)?;
+    let (status, resp_bytes) = winhttp_request("GET", &url, &ua, &headers, None, None, false)?;
     check_http_status(status, &resp_bytes, None)?;
 
     let payload: GithubReleasePayload = serde_json::from_slice(&resp_bytes)
@@ -1014,5 +1066,107 @@ mod tests {
             resolve_release_url("dimas/dping").unwrap(),
             "https://api.github.com/repos/dimas/dping/releases/latest"
         );
+    }
+
+    #[test]
+    fn test_consult_ai_and_ticket_reject_non_loopback_http_and_do_not_follow_redirect() {
+        let cfg_plain = AiConfig {
+            enabled: true,
+            provider: AiProvider::OpenAiCompatible,
+            endpoint_url: "http://api.openai.com/v1/chat/completions".to_string(),
+            model: "gpt-4o-mini".to_string(),
+            encrypted_api_key_b64: None,
+        };
+        let err = consult_ai_readonly(&cfg_plain, "sk-test", &SanitizedBundle::default(), None)
+            .unwrap_err();
+        assert!(
+            matches!(err, IntegrationError::InvalidUrl(_)),
+            "non-loopback http:// must be rejected for AI consult, got {err:?}"
+        );
+
+        let ticket = UnknownIssueTicket {
+            app_version: "0.1.0".to_string(),
+            issue_signature: "sig".to_string(),
+            created_at_epoch_s: 1,
+            bundle: SanitizedBundle::default(),
+            ai_summary: None,
+        };
+        let err2 = submit_admin_ticket("http://example.com/ticket", &ticket).unwrap_err();
+        assert!(
+            matches!(err2, IntegrationError::InvalidUrl(_)),
+            "non-loopback http:// must be rejected for admin ticket, got {err2:?}"
+        );
+
+        let target = TcpListener::bind("127.0.0.1:0").expect("bind redirect target");
+        let target_addr = target.local_addr().unwrap();
+        target.set_nonblocking(true).unwrap();
+
+        let redirector = TcpListener::bind("127.0.0.1:0").expect("bind redirector");
+        let redir_addr = redirector.local_addr().unwrap();
+
+        let server = thread::spawn(move || {
+            let (mut s, _) = redirector.accept().expect("accept redirector");
+            let _ = read_http_request(&mut s);
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            s.write_all(resp.as_bytes()).unwrap();
+            s.flush().unwrap();
+        });
+
+        let cfg_redir = AiConfig {
+            enabled: true,
+            provider: AiProvider::Gemini,
+            endpoint_url: format!("http://{redir_addr}/models:generateContent"),
+            model: "gemini-2.0-flash".to_string(),
+            encrypted_api_key_b64: None,
+        };
+        let err3 = consult_ai_readonly(&cfg_redir, "sk-redir-secret", &SanitizedBundle::default(), None)
+            .unwrap_err();
+        server.join().unwrap();
+
+        assert!(
+            matches!(err3, IntegrationError::HttpStatus { status: 302, .. }),
+            "expected 302 non-followed redirect error, got {err3:?}"
+        );
+        assert!(
+            target.accept().is_err(),
+            "redirect target must NOT receive any forwarded request"
+        );
+    }
+
+    #[test]
+    fn test_consult_ai_readonly_scrubs_user_note_pii() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock ai pii");
+        let addr = listener.local_addr().unwrap();
+
+        let server = thread::spawn(move || {
+            let (mut s, _) = listener.accept().expect("accept");
+            let (_h, body) = read_http_request(&mut s);
+            assert!(!body.contains("203.0.113.45"), "leaked IPv4 in user_note: {body}");
+            assert!(!body.contains("Andi"), "leaked username path in user_note: {body}");
+            write_http_response(
+                &mut s,
+                "200 OK",
+                r#"{"choices":[{"message":{"content":"Aman."}}]}"#,
+            );
+        });
+
+        let cfg = AiConfig {
+            enabled: true,
+            provider: AiProvider::OpenAiCompatible,
+            endpoint_url: format!("http://{addr}/v1/chat/completions"),
+            model: "m".to_string(),
+            encrypted_api_key_b64: None,
+        };
+        let reply = consult_ai_readonly(
+            &cfg,
+            "sk-ok",
+            &SanitizedBundle::default(),
+            Some(r"ping ke 203.0.113.45 dari C:\Users\Andi\Games\MyGame.exe"),
+        )
+        .expect("consult should succeed");
+        assert_eq!(reply, "Aman.");
+        server.join().unwrap();
     }
 }

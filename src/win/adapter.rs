@@ -24,6 +24,8 @@ use windows::Win32::System::Registry::{
 };
 use windows::core::PCWSTR;
 
+use crate::pii::PiiContext;
+
 use super::{AdapterAudit, AdapterAuditor, LinkType, read_wide_ptr, to_wide_null};
 
 const IF_TYPE_ETHERNET_CSMACD: u32 = 6;
@@ -554,6 +556,141 @@ impl AdapterAuditor for WinAdapterAuditor {
     }
 }
 
+fn format_mac_variants(bytes: &[u8]) -> [String; 2] {
+    let colon = bytes
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect::<Vec<_>>()
+        .join(":");
+    let hyphen = bytes
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect::<Vec<_>>()
+        .join("-");
+    [colon, hyphen]
+}
+
+fn push_unique_nonempty(dst: &mut Vec<String>, value: String) {
+    if !value.is_empty() && !dst.iter().any(|existing| existing.eq_ignore_ascii_case(&value)) {
+        dst.push(value);
+    }
+}
+
+/// Collects local PII tokens (username, hostname, adapter MACs, active Wi-Fi BSSIDs/SSIDs)
+/// read-only so clipboard, AI, and admin egress scrub them completely.
+pub fn collect_local_pii_context() -> PiiContext {
+    let mut pii = PiiContext {
+        local_username: std::env::var("USERNAME").unwrap_or_default(),
+        hostname: std::env::var("COMPUTERNAME").unwrap_or_default(),
+        local_macs: Vec::new(),
+        bssids: Vec::new(),
+        ssids: Vec::new(),
+    };
+
+    // Read local MAC addresses from GetAdaptersAddresses.
+    let mut size: u32 = 16 * 1024;
+    let mut buf: Vec<u64> = Vec::new();
+    let mut ok = false;
+    loop {
+        buf.resize(size.div_ceil(size_of::<u64>() as u32) as usize, 0);
+        let mut actual_size = (buf.len() * size_of::<u64>()) as u32;
+        // SAFETY: `buf` is 8-byte aligned and writable for `actual_size` bytes.
+        let err = unsafe {
+            GetAdaptersAddresses(
+                AF_UNSPEC.0 as u32,
+                GAA_FLAG_INCLUDE_PREFIX,
+                None,
+                Some(buf.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>()),
+                &mut actual_size,
+            )
+        };
+        if err == ERROR_BUFFER_OVERFLOW.0 {
+            size = actual_size.max(size.saturating_mul(2));
+            if size > 8 * 1024 * 1024 {
+                break;
+            }
+            continue;
+        }
+        if err == 0 {
+            ok = true;
+        }
+        break;
+    }
+
+    if ok {
+        let mut cur: *const IP_ADAPTER_ADDRESSES_LH = buf.as_ptr().cast();
+        while !cur.is_null() {
+            // SAFETY: Linked list resides inside `buf`.
+            let adapter = unsafe { &*cur };
+            let mac_len = (adapter.PhysicalAddressLength as usize).min(adapter.PhysicalAddress.len());
+            if mac_len == 6 {
+                let mac_bytes = &adapter.PhysicalAddress[..mac_len];
+                if mac_bytes.iter().any(|&b| b != 0) {
+                    for variant in format_mac_variants(mac_bytes) {
+                        push_unique_nonempty(&mut pii.local_macs, variant);
+                    }
+                }
+            }
+            cur = adapter.Next;
+        }
+    }
+
+    // Read active Wi-Fi SSIDs and BSSIDs read-only via WLAN API (graceful when WLAN service absent).
+    let mut negotiated_version = 0u32;
+    let mut client = HANDLE::default();
+    if unsafe { WlanOpenHandle(2, None, &mut negotiated_version, &mut client) } == 0 {
+        let client_guard = OwnedWlanHandle(client);
+        let mut list_ptr: *mut WLAN_INTERFACE_INFO_LIST = std::ptr::null_mut();
+        if unsafe { WlanEnumInterfaces(client_guard.0, None, &mut list_ptr) } == 0
+            && !list_ptr.is_null()
+        {
+            let _list_guard = WlanMemGuard(list_ptr.cast());
+            let count = unsafe { (*list_ptr).dwNumberOfItems as usize };
+            let infos_ptr = unsafe { std::ptr::addr_of!((*list_ptr).InterfaceInfo).cast::<windows::Win32::NetworkManagement::WiFi::WLAN_INTERFACE_INFO>() };
+            for idx in 0..count {
+                let info = unsafe { infos_ptr.add(idx).read_unaligned() };
+                let mut conn_size = 0u32;
+                let mut conn_ptr: *mut c_void = std::ptr::null_mut();
+                let q_err = unsafe {
+                    WlanQueryInterface(
+                        client_guard.0,
+                        &info.InterfaceGuid,
+                        wlan_intf_opcode_current_connection,
+                        None,
+                        &mut conn_size,
+                        &mut conn_ptr,
+                        None,
+                    )
+                };
+                if q_err == 0
+                    && !conn_ptr.is_null()
+                    && conn_size as usize >= size_of::<WLAN_CONNECTION_ATTRIBUTES>()
+                {
+                    let _conn_guard = WlanMemGuard(conn_ptr);
+                    let attrs = unsafe { &*(conn_ptr.cast::<WLAN_CONNECTION_ATTRIBUTES>()) };
+                    let bssid = &attrs.wlanAssociationAttributes.dot11Bssid;
+                    if bssid.iter().any(|&b| b != 0) {
+                        for variant in format_mac_variants(bssid) {
+                            push_unique_nonempty(&mut pii.bssids, variant);
+                        }
+                    }
+                    let ssid_len = (attrs.wlanAssociationAttributes.dot11Ssid.uSSIDLength as usize)
+                        .min(attrs.wlanAssociationAttributes.dot11Ssid.ucSSID.len());
+                    if ssid_len > 0 {
+                        let ssid = String::from_utf8_lossy(
+                            &attrs.wlanAssociationAttributes.dot11Ssid.ucSSID[..ssid_len],
+                        )
+                        .into_owned();
+                        push_unique_nonempty(&mut pii.ssids, ssid);
+                    }
+                }
+            }
+        }
+    }
+
+    pii
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -571,5 +708,16 @@ mod tests {
             .expect("audit_active_adapter should succeed read-only");
         assert!(!audit.interface_name.is_empty());
         assert!(auditor.benchmark_dns(&[]).is_empty());
+    }
+
+    #[test]
+    fn test_collect_local_pii_context_reads_machine_tokens_safely() {
+        let pii = collect_local_pii_context();
+        if let Ok(user) = std::env::var("USERNAME") {
+            assert_eq!(pii.local_username, user);
+        }
+        if let Ok(host) = std::env::var("COMPUTERNAME") {
+            assert_eq!(pii.hostname, host);
+        }
     }
 }

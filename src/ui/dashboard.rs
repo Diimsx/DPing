@@ -3,9 +3,11 @@ use egui_plot::{Legend, Line, MarkerShape, Plot, PlotPoints, Points};
 
 use crate::engine::TrayIndicator;
 
-use super::{DpingUiState, format_status_badges, relaunch_elevated};
+use super::{DpingUiState, format_status_badges};
 
-pub(crate) fn render(ui: &mut egui::Ui, state: &mut DpingUiState) {
+/// Returns `true` when the user clicks `"Aktifkan Mode Penuh (1x UAC)"`.
+pub(crate) fn render(ui: &mut egui::Ui, state: &mut DpingUiState) -> bool {
+    let mut request_elevate = false;
     let Some(status) = state.status.clone() else {
         ui.heading("Dasbor Latensi");
         ui.add_space(8.0);
@@ -14,7 +16,7 @@ pub(crate) fn render(ui: &mut egui::Ui, state: &mut DpingUiState) {
             ui.add_space(6.0);
             ui.label(RichText::new(err).color(Color32::from_rgb(241, 196, 15)));
         }
-        return;
+        return false;
     };
 
     let badges = format_status_badges(&status);
@@ -28,18 +30,7 @@ pub(crate) fn render(ui: &mut egui::Ui, state: &mut DpingUiState) {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(banner).color(Color32::from_rgb(255, 224, 130)).strong());
                     if ui.button("Aktifkan Mode Penuh (1x UAC)").clicked() {
-                        match relaunch_elevated() {
-                            Ok(()) => {
-                                state.toast = Some((
-                                    "Permintaan izin Admin diluncurkan. Tutup tray lama bila masih berjalan."
-                                        .to_string(),
-                                    false,
-                                ));
-                            }
-                            Err(err) => {
-                                state.toast = Some((err, true));
-                            }
-                        }
+                        request_elevate = true;
                     }
                 });
             });
@@ -169,6 +160,8 @@ pub(crate) fn render(ui: &mut egui::Ui, state: &mut DpingUiState) {
             }
         }
     }
+
+    request_elevate
 }
 
 fn metric_card(ui: &mut egui::Ui, label: &str, value: &str) {

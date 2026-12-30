@@ -1,7 +1,7 @@
 use std::ffi::c_void;
 use std::fmt;
 use std::mem::size_of;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -9,9 +9,9 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    ERROR_BROKEN_PIPE, ERROR_INSUFFICIENT_BUFFER, ERROR_IO_PENDING, ERROR_NO_DATA,
-    ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL,
-    LocalFree, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_IO_PENDING,
+    ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE,
+    HLOCAL, LocalFree, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -21,8 +21,8 @@ use windows::Win32::Security::{
     TokenUser,
 };
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OVERLAPPED, FILE_SHARE_MODE, FlushFileBuffers,
-    OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
+    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
+    FILE_SHARE_MODE, FlushFileBuffers, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
 };
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Pipes::{
@@ -51,6 +51,7 @@ const PIPE_CLIENT_MAX_RETRIES: usize = 5;
 const PIPE_CLIENT_RETRY_WAIT_MS: u32 = 1_000;
 const PIPE_ACCEPT_POLL_MS: u32 = 500;
 const PIPE_IO_TIMEOUT_MS: u32 = 5_000;
+const MAX_IPC_WORKERS: usize = 8;
 
 /// Request messages sent from `dping.exe --ui` to the tray daemon.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -477,14 +478,19 @@ impl SendPipeHandle {
 fn create_pipe_instance(
     pipe_wide: &[u16],
     sd: &PipeSecurityDescriptor,
+    first_instance: bool,
 ) -> Result<SendPipeHandle, IpcError> {
     let sa = sd.as_attributes();
+    let mut open_mode = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED;
+    if first_instance {
+        open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
+    }
     // SAFETY: Creating a local duplex byte-mode overlapped named pipe with restricted DACL and
-    // `PIPE_REJECT_REMOTE_CLIENTS` enabled.
+    // `PIPE_REJECT_REMOTE_CLIENTS` enabled. `FILE_FLAG_FIRST_PIPE_INSTANCE` blocks local squatting.
     let handle = unsafe {
         CreateNamedPipeW(
             PCWSTR(pipe_wide.as_ptr()),
-            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+            open_mode,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
             PIPE_UNLIMITED_INSTANCES,
             PIPE_BUFFER_BYTES,
@@ -498,6 +504,14 @@ fn create_pipe_instance(
         return Err(IpcError::Io(format!("CreateNamedPipeW gagal: {err}")));
     }
     Ok(SendPipeHandle(OwnedHandle(handle)))
+}
+
+struct WorkerSlotGuard(Arc<AtomicUsize>);
+
+impl Drop for WorkerSlotGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 fn serve_single_client<F>(
@@ -604,10 +618,12 @@ where
     let sd = build_restricted_pipe_sd()?;
     let shutdown_event = Arc::new(SharedEventHandle::create_manual_reset()?);
 
-    // Create the first pipe instance synchronously so immediate client connects succeed without racing.
-    let mut initial_pipe = Some(create_pipe_instance(&pipe_wide, &sd)?);
+    // Create the first pipe instance synchronously with FILE_FLAG_FIRST_PIPE_INSTANCE so
+    // immediate client connects succeed and pre-squatted pipe names fail cleanly.
+    let mut initial_pipe = Some(create_pipe_instance(&pipe_wide, &sd, true)?);
     let thread_shutdown = Arc::clone(&shutdown_flag);
     let thread_event = Arc::clone(&shutdown_event);
+    let handler = Arc::new(handler);
 
     let join_handle = thread::Builder::new()
         .name("dping-ipc-server".to_string())
@@ -616,12 +632,16 @@ where
                 Ok(ev) => ev,
                 Err(_) => return,
             };
+            let active_workers = Arc::new(AtomicUsize::new(0));
+            let mut workers: Vec<JoinHandle<()>> = Vec::new();
 
             while !thread_shutdown.load(Ordering::SeqCst) {
+                workers.retain(|h| !h.is_finished());
+
                 let pipe = match initial_pipe
                     .take()
                     .ok_or(())
-                    .or_else(|_| create_pipe_instance(&pipe_wide, &sd))
+                    .or_else(|_| create_pipe_instance(&pipe_wide, &sd, false))
                 {
                     Ok(p) => p,
                     Err(_) => {
@@ -683,13 +703,75 @@ where
                 };
 
                 if connected {
-                    serve_single_client(pipe.raw(), &handler, &thread_shutdown, thread_event.raw());
-                    // SAFETY: Releases the client end cleanly before closing this server handle.
-                    unsafe {
-                        let _ = DisconnectNamedPipe(pipe.raw());
+                    // Pre-create the next listening instance BEFORE serving/spawning so clients
+                    // never encounter a zero-instance pipe gap during slow WinHTTP handlers.
+                    if initial_pipe.is_none() && !thread_shutdown.load(Ordering::SeqCst) {
+                        if let Ok(next_inst) = create_pipe_instance(&pipe_wide, &sd, false) {
+                            initial_pipe = Some(next_inst);
+                        }
                     }
+
+                    let prev = active_workers.fetch_add(1, Ordering::SeqCst);
+                    if prev < MAX_IPC_WORKERS {
+                        let slot_guard = WorkerSlotGuard(Arc::clone(&active_workers));
+                        let worker_handler = Arc::clone(&handler);
+                        let worker_shutdown = Arc::clone(&thread_shutdown);
+                        let worker_event = Arc::clone(&thread_event);
+                        match thread::Builder::new()
+                            .name("dping-ipc-worker".to_string())
+                            .spawn(move || {
+                                let _slot = slot_guard;
+                                serve_single_client(
+                                    pipe.raw(),
+                                    worker_handler.as_ref(),
+                                    &worker_shutdown,
+                                    worker_event.raw(),
+                                );
+                                // SAFETY: Releases client end cleanly before dropping pipe handle.
+                                unsafe {
+                                    let _ = DisconnectNamedPipe(pipe.raw());
+                                }
+                                drop(pipe);
+                            }) {
+                            Ok(handle) => {
+                                workers.push(handle);
+                            }
+                            Err(_) => {
+                                // Drop slot guard so active_workers stays accurate.
+                                active_workers.fetch_sub(1, Ordering::SeqCst);
+                            }
+                        }
+                    } else {
+                        active_workers.fetch_sub(1, Ordering::SeqCst);
+                        // Pool saturated: reply immediately with error rather than blocking forever.
+                        let busy = IpcResponse::Error(
+                            "Layanan DPing sedang memproses banyak permintaan; coba sesaat lagi."
+                                .to_string(),
+                        );
+                        if let Ok(encoded) = encode_frame(&busy) {
+                            let dummy_flag = AtomicBool::new(false);
+                            let _ = write_all_overlapped(
+                                pipe.raw(),
+                                &encoded,
+                                &dummy_flag,
+                                thread_event.raw(),
+                            );
+                            unsafe {
+                                let _ = FlushFileBuffers(pipe.raw());
+                                let _ = DisconnectNamedPipe(pipe.raw());
+                            }
+                        }
+                        drop(pipe);
+                    }
+                } else {
+                    drop(pipe);
                 }
-                drop(pipe);
+            }
+
+            // Close any unused pre-created listening instance before joining workers.
+            drop(initial_pipe);
+            for handle in workers {
+                let _ = handle.join();
             }
         })
         .map_err(|e| IpcError::Io(format!("gagal membuat thread server IPC: {e}")))?;
@@ -734,7 +816,7 @@ pub fn send_pipe_request(pipe_name: &str, req: &IpcRequest) -> Result<IpcRespons
                     };
                     continue;
                 }
-                if attempt < PIPE_CLIENT_MAX_RETRIES && code == 2 {
+                if attempt < PIPE_CLIENT_MAX_RETRIES && code == ERROR_FILE_NOT_FOUND.0 {
                     thread::sleep(Duration::from_millis(50));
                     continue;
                 }
@@ -818,5 +900,57 @@ mod tests {
         };
         let err = send_pipe_request(r"\\.\pipe\DPingTestUnused", &req).unwrap_err();
         assert!(matches!(err, IpcError::FrameTooLarge(_)));
+    }
+
+    #[test]
+    fn test_ipc_concurrent_status_not_blocked_by_slow_request_and_first_instance_blocks_squat() {
+        let pipe_name = format!(r"\\.\pipe\DPingTestConc_{}", std::process::id());
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let expected = sample_status();
+        let expected_clone = expected.clone();
+
+        let server = start_pipe_server(&pipe_name, Arc::clone(&shutdown), move |req| match req {
+            IpcRequest::RequestAiConsult { .. } => {
+                thread::sleep(Duration::from_millis(500));
+                IpcResponse::AiReply("ok".to_string())
+            }
+            IpcRequest::GetStatus => IpcResponse::Status(expected_clone.clone()),
+            _ => IpcResponse::Ack,
+        })
+        .expect("first pipe server should start");
+
+        // Second server on same pipe name must fail (FILE_FLAG_FIRST_PIPE_INSTANCE).
+        let squat_res = start_pipe_server(
+            &pipe_name,
+            Arc::new(AtomicBool::new(false)),
+            |_| IpcResponse::Ack,
+        );
+        assert!(
+            squat_res.is_err(),
+            "second server must be rejected by FILE_FLAG_FIRST_PIPE_INSTANCE"
+        );
+
+        let slow_pipe = pipe_name.clone();
+        let slow_handle = thread::spawn(move || {
+            send_pipe_request(
+                &slow_pipe,
+                &IpcRequest::RequestAiConsult { prompt_note: None },
+            )
+            .expect("slow request should still succeed")
+        });
+
+        thread::sleep(Duration::from_millis(80));
+        let started = std::time::Instant::now();
+        let resp = send_pipe_request(&pipe_name, &IpcRequest::GetStatus)
+            .expect("GetStatus must succeed while slow request is running");
+        let elapsed = started.elapsed();
+        assert_eq!(resp, IpcResponse::Status(expected));
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "GetStatus was blocked by slow request ({elapsed:?})"
+        );
+
+        assert_eq!(slow_handle.join().unwrap(), IpcResponse::AiReply("ok".to_string()));
+        server.stop();
     }
 }

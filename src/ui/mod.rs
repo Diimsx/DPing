@@ -17,7 +17,7 @@ use crate::engine::{EngineMode, EngineStatusSnapshot};
 use crate::integrations::{ReleaseInfo, check_latest_release};
 use crate::ipc::{DPING_PIPE_NAME, IpcRequest, IpcResponse, send_pipe_request};
 use crate::storage::DataPaths;
-use crate::tray::{load_or_default_config, save_config_atomic, tray_tooltip};
+use crate::tray::{is_daemon_running, load_or_default_config, save_config_atomic, tray_tooltip};
 use crate::win::to_wide_null;
 
 const UI_WINDOW_TITLE: &str = "DPing — Pendamping Latensi Game";
@@ -79,6 +79,46 @@ pub fn relaunch_elevated() -> Result<(), String> {
     Ok(())
 }
 
+fn elevate_with_handoff_hooks<S, W, R>(
+    shutdown_daemon: S,
+    wait_for_exit: W,
+    relaunch: R,
+) -> Result<(), String>
+where
+    S: FnOnce(),
+    W: FnOnce() -> bool,
+    R: FnOnce() -> Result<(), String>,
+{
+    shutdown_daemon();
+    if !wait_for_exit() {
+        return Err(
+            "Layanan tray lama belum berhenti. Tutup ikon DPing di system tray lalu coba lagi."
+                .to_string(),
+        );
+    }
+    relaunch()
+}
+
+/// Gracefully shuts down an unprivileged daemon so its mutex releases before elevated relaunch.
+pub fn request_elevated_handoff() -> Result<(), String> {
+    elevate_with_handoff_hooks(
+        || {
+            let _ = send_pipe_request(DPING_PIPE_NAME, &IpcRequest::ShutdownDaemon);
+        },
+        || {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                if !is_daemon_running() {
+                    return true;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+            !is_daemon_running()
+        },
+        relaunch_elevated,
+    )
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UiTab {
     Dashboard,
@@ -93,6 +133,7 @@ enum BgResult {
     TicketSubmitted(Result<(), String>),
     Autostart(Result<bool, String>),
     ReleaseCheck(Result<Option<ReleaseInfo>, String>),
+    ElevateResult(Result<(), String>),
 }
 
 pub(crate) struct DpingUiState {
@@ -335,8 +376,29 @@ impl DpingUiApp {
                     self.state.checking_release = false;
                     self.state.release_status = Some(format!("Gagal cek rilis: {err}"));
                 }
+                BgResult::ElevateResult(Ok(())) => {
+                    self.state.toast = Some((
+                        "Layanan DPing ditingkatkan ke Mode Penuh (Admin).".to_string(),
+                        false,
+                    ));
+                }
+                BgResult::ElevateResult(Err(err)) => {
+                    self.state.toast = Some((err, true));
+                }
             }
         }
+    }
+
+    fn trigger_elevate_handoff(&mut self) {
+        self.state.toast = Some((
+            "Menutup layanan tray terbatas dan meminta izin Admin...".to_string(),
+            false,
+        ));
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let res = request_elevated_handoff();
+            let _ = tx.send(BgResult::ElevateResult(res));
+        });
     }
 }
 
@@ -392,7 +454,9 @@ impl eframe::App for DpingUiApp {
         egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| match self.tab {
                 UiTab::Dashboard => {
-                    dashboard::render(ui, &mut self.state);
+                    if dashboard::render(ui, &mut self.state) {
+                        self.trigger_elevate_handoff();
+                    }
                 }
                 UiTab::Diagnostics => {
                     if diagnostics::render(ui, &mut self.state) {
@@ -466,5 +530,38 @@ mod tests {
             .expect("LimitedUserMode must show banner");
         assert!(banner.contains("Mode Terbatas"));
         assert!(badges.rollback_badge.contains("Semua setelan kembali normal"));
+    }
+
+    #[test]
+    fn test_elevated_handoff_shuts_down_daemon_before_relaunch() {
+        use std::cell::RefCell;
+
+        let order = RefCell::new(Vec::new());
+        let res = elevate_with_handoff_hooks(
+            || order.borrow_mut().push("shutdown"),
+            || {
+                order.borrow_mut().push("wait");
+                true
+            },
+            || {
+                order.borrow_mut().push("relaunch");
+                Ok(())
+            },
+        );
+        assert!(res.is_ok());
+        assert_eq!(*order.borrow(), vec!["shutdown", "wait", "relaunch"]);
+
+        let mut relaunched = false;
+        let err = elevate_with_handoff_hooks(
+            || {},
+            || false,
+            || {
+                relaunched = true;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(!relaunched, "must not relaunch if old daemon is still holding mutex");
+        assert!(err.contains("Layanan tray lama"));
     }
 }

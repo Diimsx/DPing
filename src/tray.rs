@@ -7,20 +7,24 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
-    ERROR_ALREADY_EXISTS, HANDLE, HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM,
+    ERROR_ALREADY_EXISTS, GlobalFree, HANDLE, HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM,
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::Memory::{
+    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock,
+};
+use windows::Win32::System::Threading::{
+    CreateMutexW, OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, PM_REMOVE,
     PeekMessageW, PostQuitMessage, RegisterClassW, SW_RESTORE, SetForegroundWindow, ShowWindow,
@@ -30,9 +34,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::config::AppConfig;
 use crate::engine::{DpingEngine, EngineMode, EngineStatusSnapshot, TrayIndicator};
-use crate::integrations::{check_latest_release, consult_ai_readonly, format_copyable_ai_prompt, submit_admin_ticket};
+use crate::integrations::{
+    consult_ai_readonly_with_pii, format_copyable_ai_prompt, submit_admin_ticket,
+};
 use crate::ipc::{DPING_PIPE_NAME, IpcRequest, IpcResponse, start_pipe_server};
 use crate::storage::{DataPaths, write_atomic};
+use crate::win::adapter::collect_local_pii_context;
 use crate::win::{
     OwnedHandle, PrivilegeManager, WinAdapterAuditor, WinEtwTrafficSource, WinNetworkProber,
     WinPrivilegeManager, WinProcessEnumerator, WinSystemMutator, to_wide_null,
@@ -43,7 +50,6 @@ const DAEMON_MUTEX_NAME: &str = r"Local\DPingDaemonMutex";
 const HIDDEN_WINDOW_CLASS: &str = "DPingDaemonHiddenWindow";
 const UI_WINDOW_TITLE: &str = "DPing — Pendamping Latensi Game";
 const CF_UNICODETEXT_ID: u32 = 13;
-const RELEASE_CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 
 static SESSION_ENDING: AtomicBool = AtomicBool::new(false);
 
@@ -116,6 +122,25 @@ pub fn save_config_atomic(path: &Path, cfg: &AppConfig) -> io::Result<()> {
     write_atomic(path, &bytes)
 }
 
+struct GlobalMemGuard(Option<HGLOBAL>);
+
+impl GlobalMemGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for GlobalMemGuard {
+    fn drop(&mut self) {
+        if let Some(hmem) = self.0.take() {
+            // SAFETY: Memory was not handed off to the clipboard (or failed before `SetClipboardData`).
+            unsafe {
+                let _ = GlobalFree(Some(hmem));
+            }
+        }
+    }
+}
+
 /// Copies UTF-16 text directly to the Windows clipboard without spawning external tools.
 pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
     let utf16 = to_wide_null(text);
@@ -127,9 +152,10 @@ pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
     let result = (|| {
         // SAFETY: Clipboard is open and owned by this call until `CloseClipboard` runs below.
         unsafe { EmptyClipboard() }.map_err(|e| format!("EmptyClipboard gagal: {e}"))?;
-        // SAFETY: Allocates moveable global memory handed to the clipboard on `SetClipboardData`.
+        // SAFETY: Allocates moveable global memory guarded until `SetClipboardData` succeeds.
         let hmem: HGLOBAL = unsafe { GlobalAlloc(GMEM_MOVEABLE, byte_len) }
             .map_err(|e| format!("GlobalAlloc gagal: {e}"))?;
+        let mut guard = GlobalMemGuard(Some(hmem));
         let ptr = unsafe { GlobalLock(hmem) };
         if ptr.is_null() {
             return Err("GlobalLock gagal".to_string());
@@ -139,9 +165,10 @@ pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
             std::ptr::copy_nonoverlapping(utf16.as_ptr().cast::<u8>(), ptr.cast::<u8>(), byte_len);
             let _ = GlobalUnlock(hmem);
         }
-        // SAFETY: Ownership of `hmem` transfers to Windows upon success.
+        // SAFETY: Ownership of `hmem` transfers to Windows ONLY upon success.
         unsafe { SetClipboardData(CF_UNICODETEXT_ID, Some(HANDLE(hmem.0))) }
             .map_err(|e| format!("SetClipboardData gagal: {e}"))?;
+        guard.disarm();
         Ok(())
     })();
 
@@ -150,6 +177,19 @@ pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
         let _ = CloseClipboard();
     }
     result
+}
+
+/// Returns `true` if the DPing tray daemon currently holds its single-instance mutex.
+pub fn is_daemon_running() -> bool {
+    let name_wide = to_wide_null(DAEMON_MUTEX_NAME);
+    // SAFETY: Read-only probe for existing per-session daemon mutex.
+    match unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, PCWSTR(name_wide.as_ptr())) } {
+        Ok(handle) => {
+            drop(OwnedHandle(handle));
+            true
+        }
+        Err(_) => false,
+    }
 }
 
 /// Brings an existing `dping.exe --ui` window forward, or spawns a new isolated `--ui` process.
@@ -324,16 +364,14 @@ pub fn run_tray_daemon(data_paths: DataPaths) -> Result<(), Box<dyn Error>> {
                 WinEtwTrafficSource::new(),
                 WinSystemMutator,
                 WinPrivilegeManager,
-            );
+            )
+            .with_pii_context(collect_local_pii_context());
             let _ = engine.startup_recover();
             if let Ok(mut guard) = engine_status_out.lock() {
                 *guard = engine.status_snapshot();
             }
 
-            let mut last_release_check = Instant::now()
-                .checked_sub(RELEASE_CHECK_INTERVAL)
-                .unwrap_or_else(Instant::now);
-
+            let mut idle_ticks = 0u32;
             while !engine_shutdown.load(Ordering::SeqCst) && !SESSION_ENDING.load(Ordering::SeqCst) {
                 if let Ok(mut slot) = engine_pending_cfg.lock() {
                     if let Some(updated) = slot.take() {
@@ -348,13 +386,12 @@ pub fn run_tray_daemon(data_paths: DataPaths) -> Result<(), Box<dyn Error>> {
                     *guard = snap;
                 }
 
-                // Periodically check for newer releases only when idle (never during matches).
-                if is_idle && last_release_check.elapsed() >= RELEASE_CHECK_INTERVAL {
-                    let repo = engine.current_config().github_release_repo.trim().to_string();
-                    if !repo.is_empty() {
-                        let _ = check_latest_release(&repo, env!("CARGO_PKG_VERSION"));
+                // Periodically refresh local MAC/BSSID/SSID PII tokens while idle (zero network I/O).
+                if is_idle {
+                    idle_ticks = idle_ticks.wrapping_add(1);
+                    if idle_ticks % 20 == 0 {
+                        engine.update_pii_context(collect_local_pii_context());
                     }
-                    last_release_check = Instant::now();
                 }
 
                 let sleep_ms = if is_idle { 1_500 } else { 1_000 };
@@ -449,7 +486,14 @@ pub fn run_tray_daemon(data_paths: DataPaths) -> Result<(), Box<dyn Error>> {
                     "Belum ada data diagnosa sesi untuk dikonsultasikan.".to_string(),
                 );
             };
-            match consult_ai_readonly(&ai_cfg, &api_key, &bundle, prompt_note.as_deref()) {
+            let live_pii = collect_local_pii_context();
+            match consult_ai_readonly_with_pii(
+                &ai_cfg,
+                &api_key,
+                &bundle,
+                prompt_note.as_deref(),
+                &live_pii,
+            ) {
                 Ok(reply) => IpcResponse::AiReply(reply),
                 Err(err) => IpcResponse::Error(err.to_string()),
             }
@@ -470,6 +514,10 @@ pub fn run_tray_daemon(data_paths: DataPaths) -> Result<(), Box<dyn Error>> {
                 return IpcResponse::Error(format!("gagal memperbarui auto-start: {err}"));
             }
             if let Ok(mut guard) = ipc_cfg.lock() {
+                // Reload latest persisted config so any earlier offline save isn't overwritten.
+                if ipc_config_path.exists() {
+                    *guard = load_or_default_config(&ipc_config_path);
+                }
                 guard.auto_start_enabled = enable;
                 let _ = save_config_atomic(&ipc_config_path, &guard);
                 if let Ok(mut slot) = ipc_pending.lock() {
@@ -603,5 +651,25 @@ mod tests {
             }
         }
         assert!(tray_tooltip(TrayIndicator::ExternalOrActionRed).contains("Gangguan rute ISP"));
+    }
+
+    #[test]
+    fn test_global_mem_guard_disarms_cleanly_and_frees_on_error() {
+        // SAFETY: Small moveable allocation used strictly to verify RAII guard ownership semantics.
+        let h1 = unsafe { GlobalAlloc(GMEM_MOVEABLE, 16) }.expect("alloc h1");
+        let mut g1 = GlobalMemGuard(Some(h1));
+        assert!(g1.0.is_some());
+        g1.disarm();
+        assert!(g1.0.is_none());
+        drop(g1);
+        // Free h1 explicitly since no clipboard takeover happened in this unit test.
+        unsafe {
+            let _ = GlobalFree(Some(h1));
+        }
+
+        let h2 = unsafe { GlobalAlloc(GMEM_MOVEABLE, 16) }.expect("alloc h2");
+        let g2 = GlobalMemGuard(Some(h2));
+        assert!(g2.0.is_some());
+        drop(g2); // Must invoke GlobalFree without panic or crash.
     }
 }

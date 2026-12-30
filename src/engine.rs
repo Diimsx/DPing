@@ -30,6 +30,7 @@ const JITTER_WINDOW_LEN: usize = 15;
 const SESSION_LOG_MAX_BYTES: u64 = 2 * 1024 * 1024;
 const SESSION_LOG_MAX_FILES: usize = 5;
 const MAX_RAW_LOGS: usize = 50;
+pub const MAX_TIMELINE_POINTS: usize = 1_800;
 
 /// Privilege mode under which the DPing orchestrator is operating.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -256,6 +257,11 @@ where
     pub fn with_pii_context(mut self, pii: PiiContext) -> Self {
         self.pii = pii;
         self
+    }
+
+    /// Updates the live PII scrubbing context (e.g., after Wi-Fi roaming).
+    pub fn update_pii_context(&mut self, pii: PiiContext) {
+        self.pii = pii;
     }
 
     /// Returns a reference to the current engine configuration.
@@ -831,6 +837,10 @@ where
             session.push_log(note.clone());
         }
 
+        if session.timeline.len() >= MAX_TIMELINE_POINTS {
+            let overflow = session.timeline.len() + 1 - MAX_TIMELINE_POINTS;
+            session.timeline.drain(0..overflow);
+        }
         session.timeline.push(TimelinePoint {
             timestamp_ms,
             anchor_rtt_ms,
@@ -2255,6 +2265,42 @@ mod tests {
         assert!(!engine.status_snapshot().rollback_clean);
         assert_eq!(*mock.etw_start_calls.lock().unwrap(), etw_before);
         assert!(paths.snapshot_path.exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_session_timeline_is_capped_to_max_points() {
+        let root = make_temp_root("timeline_cap");
+        let paths = resolve_data_paths(&root);
+        let mock = UnitMock::default();
+        seed_valorant_and_onedrive(&mock);
+
+        let mut engine = DpingEngine::new(
+            AppConfig::default(),
+            paths,
+            mock.clone(),
+            mock.clone(),
+            mock.clone(),
+            mock.clone(),
+            mock.clone(),
+            mock.clone(),
+        );
+        engine.startup_recover().unwrap();
+        let total = 1_850u64;
+        for t in 0..total {
+            engine.poll_tick_at(t * 1000).unwrap();
+        }
+        let status = engine.status_snapshot();
+        let report = status.latest_report.as_ref().expect("active report");
+        assert_eq!(report.timeline.len(), 1_800);
+        assert_eq!(report.timeline.first().unwrap().timestamp_ms, 50_000);
+        assert_eq!(report.timeline.last().unwrap().timestamp_ms, (total - 1) * 1000);
+        let encoded_len = serde_json::to_vec(&status).unwrap().len();
+        assert!(
+            encoded_len < 4 * 1024 * 1024,
+            "status snapshot must stay well below 4 MiB IPC frame limit (got {encoded_len})"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

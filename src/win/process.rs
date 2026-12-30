@@ -382,21 +382,13 @@ impl ProcessEnumerator for WinProcessEnumerator {
 
             let name = if pid == 0 {
                 "System Idle Process".to_string()
-            } else if !entry.ImageName.Buffer.is_null() && entry.ImageName.Length > 0 {
-                let ptr_addr = entry.ImageName.Buffer.0 as usize;
-                let byte_len = entry.ImageName.Length as usize;
-                if ptr_addr >= buf_start && ptr_addr.saturating_add(byte_len) <= buf_end {
-                    let units = byte_len / 2;
-                    // SAFETY: Verified `ImageName.Buffer` + `Length` lies strictly within `buf`.
-                    let slice = unsafe {
-                        std::slice::from_raw_parts(entry.ImageName.Buffer.0, units)
-                    };
-                    String::from_utf16_lossy(slice)
-                } else {
-                    String::new()
-                }
             } else {
-                String::new()
+                decode_image_name_safe(
+                    entry.ImageName.Buffer.0,
+                    entry.ImageName.Length as usize,
+                    buf_start,
+                    buf_end,
+                )
             };
 
             processes.push(LiveProcessInfo {
@@ -418,6 +410,30 @@ impl ProcessEnumerator for WinProcessEnumerator {
 
         Ok(processes)
     }
+}
+
+fn decode_image_name_safe(
+    ptr: *const u16,
+    byte_len: usize,
+    buf_start: usize,
+    buf_end: usize,
+) -> String {
+    if ptr.is_null() || byte_len < 2 {
+        return String::new();
+    }
+    let ptr_addr = ptr as usize;
+    if ptr_addr < buf_start || ptr_addr.saturating_add(byte_len) > buf_end {
+        return String::new();
+    }
+    let units = byte_len / 2;
+    let mut utf16 = Vec::with_capacity(units);
+    for idx in 0..units {
+        // SAFETY: Verified `[ptr_addr, ptr_addr + byte_len)` lies inside the live buffer;
+        // `read_unaligned` avoids UB even if `ImageName.Buffer` is not 2-byte aligned.
+        let unit = unsafe { std::ptr::read_unaligned(ptr.cast::<u8>().add(idx * 2).cast::<u16>()) };
+        utf16.push(unit);
+    }
+    String::from_utf16_lossy(&utf16)
 }
 
 #[cfg(test)]
@@ -466,5 +482,26 @@ mod tests {
         let mutator_err_self =
             lower_process_priority_impl(std::process::id()).unwrap_err();
         assert!(matches!(mutator_err_self, WinMutateError::ProtectedProcess(_)));
+    }
+
+    #[test]
+    fn test_decode_image_name_safe_handles_unaligned_pointer() {
+        let mut backing = vec![0xAAu8; 32];
+        let encoded: Vec<u16> = "game.exe".encode_utf16().collect();
+        let byte_len = encoded.len() * 2;
+        for (i, unit) in encoded.iter().enumerate() {
+            let bytes = unit.to_ne_bytes();
+            backing[1 + i * 2] = bytes[0];
+            backing[1 + i * 2 + 1] = bytes[1];
+        }
+        let unaligned_ptr = unsafe { backing.as_ptr().add(1).cast::<u16>() };
+        assert_eq!((unaligned_ptr as usize) % 2, 1);
+        let decoded = decode_image_name_safe(
+            unaligned_ptr,
+            byte_len,
+            backing.as_ptr() as usize,
+            backing.as_ptr() as usize + backing.len(),
+        );
+        assert_eq!(decoded, "game.exe");
     }
 }

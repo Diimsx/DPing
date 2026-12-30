@@ -199,13 +199,14 @@ impl Drop for WinEtwTrafficSource {
     }
 }
 
-fn build_trace_properties_buf(session_name: &str) -> Vec<u8> {
+fn build_trace_properties_buf(session_name: &str) -> Vec<u64> {
     let name_bytes = (session_name.encode_utf16().count() + 1) * size_of::<u16>();
     let total_size = size_of::<EVENT_TRACE_PROPERTIES>() + name_bytes;
-    let mut buf = vec![0u8; total_size];
-    // SAFETY: `buf` is at least `size_of::<EVENT_TRACE_PROPERTIES>()` bytes and zero-initialized.
+    let words = total_size.div_ceil(size_of::<u64>()).max(1);
+    let mut buf = vec![0u64; words];
+    // SAFETY: `Vec<u64>` is 8-byte aligned (>= `align_of::<EVENT_TRACE_PROPERTIES>()`) and zero-initialized.
     let props = unsafe { &mut *(buf.as_mut_ptr().cast::<EVENT_TRACE_PROPERTIES>()) };
-    props.Wnode.BufferSize = total_size as u32;
+    props.Wnode.BufferSize = (words * size_of::<u64>()) as u32;
     props.Wnode.Flags = WNODE_FLAG_TRACED_GUID;
     props.Wnode.ClientContext = 1; // QPC clock resolution
     props.BufferSize = 64;
@@ -528,5 +529,25 @@ mod tests {
         assert!(parse_kernel_network_event(42, 1, &recv_payload[..10]).is_none());
         // Unknown event ID must return None cleanly.
         assert!(parse_kernel_network_event(999, 1, &recv_payload).is_none());
+    }
+
+    #[test]
+    fn test_build_trace_properties_buf_aligned_for_event_trace_properties() {
+        let align = std::mem::align_of::<EVENT_TRACE_PROPERTIES>();
+        let min_size = size_of::<EVENT_TRACE_PROPERTIES>()
+            + (SESSION_NAME.encode_utf16().count() + 1) * size_of::<u16>();
+        let mut hold = Vec::new();
+        for i in 0..64 {
+            // Allocate odd-sized buffers to nudge Vec<u8> allocator off 8-byte alignment if unaligned.
+            hold.push(vec![1u8; (i % 7) + 1]);
+            let buf = build_trace_properties_buf(SESSION_NAME);
+            assert_eq!(
+                (buf.as_ptr() as usize) % align,
+                0,
+                "EVENT_TRACE_PROPERTIES buffer must be {align}-byte aligned (iteration {i})"
+            );
+            assert!(buf.len() * std::mem::size_of_val(&buf[0]) >= min_size);
+        }
+        drop(hold);
     }
 }

@@ -836,15 +836,32 @@ pub(crate) fn pause_update_services_with_ops(
         let state = match ops.open_and_query_state(svc_name) {
             Ok(s) => s,
             Err(WinMutateError::NotFound(_)) => continue,
-            Err(err) => return Err(err),
+            Err(err) => {
+                if !backups.is_empty() {
+                    let _ = restore_services_with_ops(&backups, ops, Duration::from_millis(250));
+                }
+                return Err(err);
+            }
         };
 
-        if state == SERVICE_RUNNING.0 && ops.pause_or_stop_running(svc_name)? {
-            backups.push(ServiceBackup {
-                name: svc_name.to_string(),
-                previous_state: "Running".to_string(),
-                previous_start_type: None,
-            });
+        if state == SERVICE_RUNNING.0 {
+            match ops.pause_or_stop_running(svc_name) {
+                Ok(true) => {
+                    backups.push(ServiceBackup {
+                        name: svc_name.to_string(),
+                        previous_state: "Running".to_string(),
+                        previous_start_type: None,
+                    });
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    if !backups.is_empty() {
+                        let _ =
+                            restore_services_with_ops(&backups, ops, Duration::from_millis(250));
+                    }
+                    return Err(err);
+                }
+            }
         }
     }
     Ok(backups)
@@ -1355,6 +1372,58 @@ mod tests {
                 "start:PendingStopSvc".to_string(),
                 "continue:PendingPauseSvc".to_string()
             ]
+        );
+    }
+
+    #[test]
+    fn test_pause_update_services_rolls_back_earlier_paused_on_mid_loop_error() {
+        struct FakeMidFailOps {
+            dosvc_state: u32,
+            actions: Vec<String>,
+        }
+
+        impl ServiceOps for FakeMidFailOps {
+            fn open_and_query_state(&mut self, name: &str) -> Result<u32, WinMutateError> {
+                match name {
+                    "DoSvc" => Ok(self.dosvc_state),
+                    "UsoSvc" => Ok(SERVICE_RUNNING.0),
+                    _ => Err(WinMutateError::NotFound(name.to_string())),
+                }
+            }
+
+            fn pause_or_stop_running(&mut self, name: &str) -> Result<bool, WinMutateError> {
+                if name == "DoSvc" {
+                    self.dosvc_state = SERVICE_PAUSED.0;
+                    self.actions.push("pause:DoSvc".to_string());
+                    return Ok(true);
+                }
+                Err(WinMutateError::AccessDenied("UsoSvc pause denied".to_string()))
+            }
+
+            fn continue_paused(&mut self, name: &str) -> Result<(), WinMutateError> {
+                if name == "DoSvc" {
+                    self.dosvc_state = SERVICE_RUNNING.0;
+                }
+                self.actions.push(format!("continue:{name}"));
+                Ok(())
+            }
+
+            fn start_stopped(&mut self, name: &str) -> Result<(), WinMutateError> {
+                self.actions.push(format!("start:{name}"));
+                Ok(())
+            }
+        }
+
+        let mut ops = FakeMidFailOps {
+            dosvc_state: SERVICE_RUNNING.0,
+            actions: Vec::new(),
+        };
+        let err = pause_update_services_with_ops(&mut ops).unwrap_err();
+        assert!(matches!(err, WinMutateError::AccessDenied(_)));
+        assert_eq!(ops.dosvc_state, SERVICE_RUNNING.0);
+        assert_eq!(
+            ops.actions,
+            vec!["pause:DoSvc".to_string(), "continue:DoSvc".to_string()]
         );
     }
 }
