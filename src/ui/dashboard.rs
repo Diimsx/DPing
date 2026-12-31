@@ -3,7 +3,7 @@ use egui_plot::{Legend, Line, MarkerShape, Plot, PlotPoints, Points};
 
 use crate::engine::{EngineStatusSnapshot, TrayIndicator};
 
-use super::theme;
+use super::theme::{self, IconKind};
 use super::{DpingUiState, format_status_badges};
 
 pub(crate) enum DashboardAction {
@@ -12,6 +12,8 @@ pub(crate) enum DashboardAction {
     DisableVpns,
     RestoreVpns,
     OpenChecks,
+    OpenGames,
+    OpenVpn,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,20 +87,21 @@ pub(crate) fn render(ui: &mut egui::Ui, state: &mut DpingUiState) -> DashboardAc
     let mut action = DashboardAction::None;
 
     let Some(status) = state.status.clone() else {
+        theme::section_header(ui, "Status Koneksi", None);
+        ui.add_space(theme::SP_SM);
         theme::card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(
-                RichText::new("Menghubungkan ke layanan latar belakang DPing")
+                RichText::new("Menghubungkan ke layanan latar belakang DPing...")
                     .color(theme::TEXT)
-                    .size(theme::FS_HEADING)
+                    .size(theme::FS_EMPHASIS)
                     .strong(),
             );
             ui.add_space(theme::SP_XS);
             ui.label(
-                RichText::new(
-                    "Layanan tray DPing sedang dinyalakan atau dihubungi. Jendela ini akan terisi otomatis dalam beberapa detik.",
-                )
-                .color(theme::TEXT_MUTED),
+                RichText::new("Jendela ini akan terisi otomatis dalam beberapa detik.")
+                    .color(theme::TEXT_MUTED)
+                    .size(theme::FS_LABEL),
             );
             if let Some(err) = &state.daemon_error {
                 ui.add_space(theme::SP_SM);
@@ -110,17 +113,17 @@ pub(crate) fn render(ui: &mut egui::Ui, state: &mut DpingUiState) -> DashboardAc
 
     let badges = format_status_badges(&status);
 
-    // Limited mode banner (sole primary button when present).
+    // Limited mode callout.
     if let Some(banner) = &badges.mode_banner {
         theme::callout_frame(theme::WARN).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
+            ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     ui.label(RichText::new("Mode Terbatas").color(theme::WARN).strong());
                     ui.label(RichText::new(banner).color(theme::TEXT_MUTED).size(theme::FS_LABEL));
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if theme::primary_button(ui, "Aktifkan Mode Penuh (1x UAC)").clicked() {
+                    if theme::primary_button(ui, "Aktifkan Admin").clicked() {
                         action = DashboardAction::Elevate;
                     }
                 });
@@ -142,38 +145,17 @@ pub(crate) fn render(ui: &mut egui::Ui, state: &mut DpingUiState) -> DashboardAc
         status.status_headline.clone()
     };
 
-    let subtitle = match status.tray {
-        TrayIndicator::IdleGray => {
-            "DPing siap memantau otomatis begitu Anda membuka game. Anda juga dapat memeriksa DNS atau bufferbloat terlebih dahulu."
-        }
-        TrayIndicator::GuardingGreen => {
-            "Koneksi ke server game terpantau lancar tanpa perlu perubahan tambahan."
-        }
-        TrayIndicator::MitigatedYellow => {
-            "Lonjakan lokal terdeteksi dan sedang ditangani dengan perubahan aman yang dapat dipulihkan."
-        }
-        TrayIndicator::ExternalOrActionRed => {
-            "Ada indikasi gangguan di luar kendali lokal (rute ISP) atau tindakan jaringan yang disarankan."
-        }
-    };
+    // 1. Current Status card (mirrors Discord's `Current Game` card).
+    ui.horizontal(|ui| {
+        theme::section_header(ui, "Status Saat Ini", None);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            theme::status_pill(ui, status_color, pill_text);
+        });
+    });
+    ui.add_space(theme::SP_SM);
 
-    // Hero status card.
     theme::card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.horizontal(|ui| {
-            theme::status_pill(ui, status_color, pill_text);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let rb_color = if status.rollback_clean {
-                    theme::OK
-                } else if status.active_game.is_some() || !status.vpn_disabled_names.is_empty() {
-                    theme::INFO
-                } else {
-                    theme::WARN
-                };
-                theme::status_pill(ui, rb_color, &badges.rollback_badge);
-            });
-        });
-        ui.add_space(theme::SP_SM);
         ui.label(
             RichText::new(headline)
                 .color(theme::TEXT)
@@ -181,21 +163,37 @@ pub(crate) fn render(ui: &mut egui::Ui, state: &mut DpingUiState) -> DashboardAc
                 .strong(),
         );
         ui.add_space(theme::SP_XS);
-        ui.label(RichText::new(subtitle).color(theme::TEXT_MUTED).size(theme::FS_BODY));
-
-        ui.add_space(theme::SP_LG);
+        ui.label(
+            RichText::new(match status.tray {
+                TrayIndicator::IdleGray => {
+                    "DPing siap memantau otomatis begitu Anda membuka game terdaftar."
+                }
+                TrayIndicator::GuardingGreen => {
+                    "Koneksi ke server game terpantau stabil tanpa gangguan lokal."
+                }
+                TrayIndicator::MitigatedYellow => {
+                    "Lonjakan lokal terdeteksi dan sedang diredam sementara."
+                }
+                TrayIndicator::ExternalOrActionRed => {
+                    "Ada indikasi gangguan rute ISP atau saran tindakan di bawah."
+                }
+            })
+            .color(theme::TEXT_MUTED)
+            .size(theme::FS_LABEL),
+        );
+        ui.add_space(theme::SP_MD);
         render_path_strip(ui, &build_path_strip(&status));
     });
 
     ui.add_space(theme::SP_MD);
 
-    // 4-column metric strip.
+    // 2. 4-column metric tiles.
     let gap = theme::SP_SM;
     let total_w = ui.available_width();
-    let card_w = ((total_w - gap * 3.0) / 4.0).max(120.0);
+    let card_w = ((total_w - gap * 3.0) / 4.0).max(115.0);
     let stats = status.latest_report.as_ref().map(|r| &r.latency_stats);
     let p_sub = stats.and_then(|s| match (s.p50_ms, s.p95_ms) {
-        (Some(p50), Some(p95)) => Some(format!("p50 {p50:.0} / p95 {p95:.0} ms")),
+        (Some(p50), Some(p95)) => Some(format!("p50 {p50:.0} / p95 {p95:.0}")),
         _ => None,
     });
 
@@ -204,11 +202,11 @@ pub(crate) fn render(ui: &mut egui::Ui, state: &mut DpingUiState) -> DashboardAc
         theme::metric_cell(
             ui,
             "Game",
-            status.active_game.as_deref().unwrap_or("Tidak aktif"),
+            status.active_game.as_deref().unwrap_or("Tidak ada"),
             Some(if status.active_game.is_some() {
                 "Dipantau otomatis"
             } else {
-                "Atur di Game & Aplikasi"
+                "Buka game untuk mulai"
             }),
             card_w,
         );
@@ -226,7 +224,7 @@ pub(crate) fn render(ui: &mut egui::Ui, state: &mut DpingUiState) -> DashboardAc
             ui,
             "Jitter",
             &format!("{:.1} ms", status.current_jitter_ms),
-            Some("Ideal di bawah 10 ms"),
+            Some("Ideal < 10 ms"),
             card_w,
         );
         theme::metric_cell(
@@ -238,14 +236,13 @@ pub(crate) fn render(ui: &mut egui::Ui, state: &mut DpingUiState) -> DashboardAc
         );
     });
 
-    ui.add_space(theme::SP_MD);
-
-    // Contextual advice & VPN controls.
+    // Contextual advice & VPN action bar.
     let has_vpn_advice = status.recommended_actions.iter().any(|r| {
         let low = r.to_ascii_lowercase();
         low.contains("vpn") || low.contains("tunnel")
     });
     if !status.recommended_actions.is_empty() || !status.vpn_disabled_names.is_empty() {
+        ui.add_space(theme::SP_MD);
         let accent = if has_vpn_advice {
             theme::WARN
         } else {
@@ -262,20 +259,16 @@ pub(crate) fn render(ui: &mut egui::Ui, state: &mut DpingUiState) -> DashboardAc
                 );
                 ui.add_space(theme::SP_XS);
                 for rec in &status.recommended_actions {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("•").color(accent));
-                        ui.label(RichText::new(rec).color(theme::TEXT));
-                    });
+                    ui.label(RichText::new(format!("• {rec}")).color(theme::TEXT));
                 }
             }
-
             if !status.vpn_disabled_names.is_empty() {
                 if !status.recommended_actions.is_empty() {
                     ui.add_space(theme::SP_SM);
                 }
                 ui.label(
                     RichText::new(format!(
-                        "Sedang dijeda sementara oleh DPing ({}): {}",
+                        "Sedang dijeda DPing ({}): {}",
                         status.vpn_disabled_names.len(),
                         status.vpn_disabled_names.join(", ")
                     ))
@@ -283,7 +276,6 @@ pub(crate) fn render(ui: &mut egui::Ui, state: &mut DpingUiState) -> DashboardAc
                     .size(theme::FS_LABEL),
                 );
             }
-
             if has_vpn_advice || !status.vpn_disabled_names.is_empty() {
                 ui.add_space(theme::SP_SM);
                 ui.horizontal(|ui| {
@@ -312,178 +304,186 @@ pub(crate) fn render(ui: &mut egui::Ui, state: &mut DpingUiState) -> DashboardAc
                 });
             }
         });
-        ui.add_space(theme::SP_MD);
     }
 
-    // Latency timeline chart card.
-    theme::card_frame().show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.horizontal(|ui| {
-            theme::section_header(
-                ui,
-                "Riwayat Latensi",
-                Some("Perbandingan waktu tempuh ke router rumah (hijau) dan server game (biru)."),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if theme::secondary_button(ui, "Reset Zoom").clicked() {
-                    state.plot_reset_pending = true;
-                }
-            });
+    theme::section_divider(ui);
+
+    // 3. Latency timeline.
+    ui.horizontal(|ui| {
+        theme::section_header(
+            ui,
+            "Riwayat Latensi",
+            Some("Router rumah (hijau) vs server game (biru)."),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if theme::secondary_button(ui, "Reset Zoom").clicked() {
+                state.plot_reset_pending = true;
+            }
         });
-        ui.add_space(theme::SP_SM);
+    });
+    ui.add_space(theme::SP_SM);
 
-        let current_session_id = status.latest_report.as_ref().map(|r| r.session_id.clone());
-        if current_session_id != state.plot_session_id {
-            state.plot_session_id = current_session_id;
-            state.plot_had_data = false;
-            state.plot_reset_pending = true;
-        }
+    let current_session_id = status.latest_report.as_ref().map(|r| r.session_id.clone());
+    if current_session_id != state.plot_session_id {
+        state.plot_session_id = current_session_id;
+        state.plot_had_data = false;
+        state.plot_reset_pending = true;
+    }
 
-        let timeline = status
-            .latest_report
-            .as_ref()
-            .map(|r| r.timeline.clone())
-            .unwrap_or_default();
-        let (anchor_pts, gw_pts, event_pts) = build_plot_series(&timeline);
+    let timeline = status
+        .latest_report
+        .as_ref()
+        .map(|r| r.timeline.clone())
+        .unwrap_or_default();
+    let (anchor_pts, gw_pts, event_pts) = build_plot_series(&timeline);
 
-        if anchor_pts.is_empty() && gw_pts.is_empty() {
-            state.plot_had_data = false;
-            theme::subtle_frame().show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.add_space(theme::SP_MD);
-                ui.vertical_centered(|ui| {
-                    ui.label(
-                        RichText::new("Belum ada grafik latensi")
-                            .color(theme::TEXT)
-                            .strong(),
-                    );
-                    ui.label(
-                        RichText::new(
-                            "Masuk ke pertandingan game untuk mulai merekam grafik, atau uji DNS dan bufferbloat sekarang.",
-                        )
+    if anchor_pts.is_empty() && gw_pts.is_empty() {
+        state.plot_had_data = false;
+        theme::subtle_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.add_space(theme::SP_SM);
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new("Belum ada grafik latensi").color(theme::TEXT).strong());
+                ui.label(
+                    RichText::new("Masuk ke pertandingan game untuk merekam grafik, atau uji DNS dan bufferbloat.")
                         .color(theme::TEXT_MUTED)
                         .size(theme::FS_LABEL),
-                    );
-                    ui.add_space(theme::SP_SM);
-                    if badges.mode_banner.is_none()
-                        && !has_vpn_advice
-                        && theme::primary_button(ui, "Buka Cek Koneksi").clicked()
-                    {
-                        action = DashboardAction::OpenChecks;
-                    }
-                });
-                ui.add_space(theme::SP_MD);
-            });
-        } else {
-            let should_reset = state.plot_reset_pending || !state.plot_had_data;
-            state.plot_had_data = true;
-            state.plot_reset_pending = false;
-
-            let mut plot = Plot::new("dping_latency_plot")
-                .height(240.0)
-                .x_axis_label("Waktu (detik)")
-                .y_axis_label("Latensi (ms)")
-                .include_y(0.0)
-                .allow_scroll(false)
-                .allow_double_click_reset(true)
-                .legend(Legend::default());
-            if should_reset {
-                plot = plot.reset();
-            }
-
-            plot.show(ui, |plot_ui| {
-                if anchor_pts.len() == 1 {
-                    plot_ui.points(
-                        Points::new("Server Game", PlotPoints::from(anchor_pts))
-                            .color(theme::ACCENT)
-                            .radius(4.0),
-                    );
-                } else if !anchor_pts.is_empty() {
-                    plot_ui.line(
-                        Line::new("Server Game", PlotPoints::from(anchor_pts))
-                            .color(theme::ACCENT)
-                            .width(2.0),
-                    );
-                }
-                if gw_pts.len() == 1 {
-                    plot_ui.points(
-                        Points::new("Router / Gateway", PlotPoints::from(gw_pts))
-                            .color(theme::OK)
-                            .radius(3.5),
-                    );
-                } else if !gw_pts.is_empty() {
-                    plot_ui.line(
-                        Line::new("Router / Gateway", PlotPoints::from(gw_pts))
-                            .color(theme::OK)
-                            .width(1.6),
-                    );
-                }
-                if !event_pts.is_empty() {
-                    plot_ui.points(
-                        Points::new("Spike / Mitigasi", PlotPoints::from(event_pts))
-                            .color(theme::WARN)
-                            .shape(MarkerShape::Diamond)
-                            .radius(5.0),
-                    );
+                );
+                ui.add_space(theme::SP_SM);
+                if badges.mode_banner.is_none()
+                    && !has_vpn_advice
+                    && theme::primary_button(ui, "Buka Cek Koneksi").clicked()
+                {
+                    action = DashboardAction::OpenChecks;
                 }
             });
+            ui.add_space(theme::SP_SM);
+        });
+    } else {
+        let should_reset = state.plot_reset_pending || !state.plot_had_data;
+        state.plot_had_data = true;
+        state.plot_reset_pending = false;
+
+        let mut plot = Plot::new("dping_latency_plot")
+            .height(220.0)
+            .x_axis_label("Waktu (detik)")
+            .y_axis_label("Latensi (ms)")
+            .include_y(0.0)
+            .allow_scroll(false)
+            .allow_double_click_reset(true)
+            .legend(Legend::default());
+        if should_reset {
+            plot = plot.reset();
         }
-    });
+
+        plot.show(ui, |plot_ui| {
+            if anchor_pts.len() == 1 {
+                plot_ui.points(
+                    Points::new("Server Game", PlotPoints::from(anchor_pts))
+                        .color(theme::ACCENT)
+                        .radius(4.0),
+                );
+            } else if !anchor_pts.is_empty() {
+                plot_ui.line(
+                    Line::new("Server Game", PlotPoints::from(anchor_pts))
+                        .color(theme::ACCENT)
+                        .width(2.0),
+                );
+            }
+            if gw_pts.len() == 1 {
+                plot_ui.points(
+                    Points::new("Router / Gateway", PlotPoints::from(gw_pts))
+                        .color(theme::OK)
+                        .radius(3.5),
+                );
+            } else if !gw_pts.is_empty() {
+                plot_ui.line(
+                    Line::new("Router / Gateway", PlotPoints::from(gw_pts))
+                        .color(theme::OK)
+                        .width(1.6),
+                );
+            }
+            if !event_pts.is_empty() {
+                plot_ui.points(
+                    Points::new("Spike / Mitigasi", PlotPoints::from(event_pts))
+                        .color(theme::WARN)
+                        .shape(MarkerShape::Diamond)
+                        .radius(5.0),
+                );
+            }
+        });
+    }
 
     if let Some(report) = &status.latest_report {
         ui.add_space(theme::SP_MD);
-        theme::card_frame().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                theme::section_header(
-                    ui,
-                    &format!("Ringkasan Sesi: {}", report.game_name),
-                    None,
-                );
-                if report.latency_stats.samples > 0 {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let s = &report.latency_stats;
-                        ui.label(
-                            RichText::new(format!(
-                                "{} sampel · p50 {} · p95 {} · p99 {}",
-                                s.samples,
-                                fmt_opt_ms(s.p50_ms),
-                                fmt_opt_ms(s.p95_ms),
-                                fmt_opt_ms(s.p99_ms),
-                            ))
-                            .color(theme::TEXT_MUTED)
-                            .size(theme::FS_LABEL),
-                        );
-                    });
-                }
-            });
-
-            if report.external_fault_detected {
-                ui.add_space(theme::SP_XS);
-                ui.label(
-                    RichText::new(
-                        "Gangguan rute ISP eksternal terdeteksi — DPing sengaja tidak memaksakan tweak lokal.",
-                    )
-                    .color(theme::BAD)
-                    .size(theme::FS_LABEL),
-                );
-            }
-
-            ui.add_space(theme::SP_SM);
-            if report.actions_taken.is_empty() {
-                ui.label(
-                    RichText::new("Tidak ada perubahan sistem yang diperlukan selama sesi ini.")
-                        .color(theme::TEXT_MUTED),
-                );
-            } else {
-                for act in &report.actions_taken {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("•").color(theme::TEXT_MUTED));
-                        ui.label(RichText::new(act).color(theme::TEXT));
-                    });
-                }
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!("Ringkasan Sesi: {}", report.game_name))
+                    .color(theme::TEXT)
+                    .strong(),
+            );
+            if report.latency_stats.samples > 0 {
+                let s = &report.latency_stats;
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} sampel · p50 {} · p95 {} · p99 {}",
+                            s.samples,
+                            fmt_opt_ms(s.p50_ms),
+                            fmt_opt_ms(s.p95_ms),
+                            fmt_opt_ms(s.p99_ms),
+                        ))
+                        .color(theme::TEXT_MUTED)
+                        .size(theme::FS_LABEL),
+                    );
+                });
             }
         });
+        if report.external_fault_detected {
+            ui.label(
+                RichText::new("Gangguan rute ISP terdeteksi — DPing tidak memaksakan tweak lokal.")
+                    .color(theme::BAD)
+                    .size(theme::FS_LABEL),
+            );
+        }
+        if !report.actions_taken.is_empty() {
+            ui.add_space(theme::SP_XS);
+            for act in &report.actions_taken {
+                ui.label(RichText::new(format!("• {act}")).color(theme::TEXT_MUTED).size(theme::FS_LABEL));
+            }
+        }
+    }
+
+    theme::section_divider(ui);
+
+    // 4. Related Settings shortcuts (Discord feel).
+    ui.label(
+        RichText::new("Pintasan Terkait")
+            .color(theme::TEXT_MUTED)
+            .size(theme::FS_LABEL)
+            .strong(),
+    );
+    ui.add_space(theme::SP_SM);
+    if theme::related_setting_row(
+        ui,
+        IconKind::Gamepad,
+        "Game Terdaftar",
+        "Aktifkan game dari katalog bawaan agar dipantau otomatis.",
+    )
+    .clicked()
+    {
+        action = DashboardAction::OpenGames;
+    }
+    ui.add_space(theme::SP_SM);
+    if theme::related_setting_row(
+        ui,
+        IconKind::Shield,
+        "VPN & Tunnel",
+        "Matikan sementara Radmin, Netbird, Hamachi, ZeroTier, atau VPN lain dalam 1 klik.",
+    )
+    .clicked()
+    {
+        action = DashboardAction::OpenVpn;
     }
 
     action
@@ -492,19 +492,28 @@ pub(crate) fn render(ui: &mut egui::Ui, state: &mut DpingUiState) -> DashboardAc
 fn render_path_strip(ui: &mut egui::Ui, nodes: &[PathNode; 3]) {
     let gap = 22.0;
     let total_w = ui.available_width();
-    let node_w = ((total_w - gap * 2.0) / 3.0).max(110.0);
+    let node_w = ((total_w - gap * 2.0) / 3.0).max(108.0);
 
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         for (i, node) in nodes.iter().enumerate() {
             theme::subtle_frame().show(ui, |ui| {
-                ui.set_width((node_w - theme::SP_MD * 2.0).max(90.0));
+                ui.set_width((node_w - theme::SP_MD * 2.0).max(86.0));
                 ui.horizontal(|ui| {
                     theme::status_dot(ui, node.color, 4.0);
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 1.0;
-                        ui.label(RichText::new(node.title).color(theme::TEXT_MUTED).size(theme::FS_CAPTION));
-                        ui.label(RichText::new(&node.value).color(theme::TEXT).size(theme::FS_BODY).strong());
+                        ui.label(
+                            RichText::new(node.title)
+                                .color(theme::TEXT_DIM)
+                                .size(theme::FS_CAPTION),
+                        );
+                        ui.label(
+                            RichText::new(&node.value)
+                                .color(theme::TEXT)
+                                .size(theme::FS_BODY)
+                                .strong(),
+                        );
                     });
                 });
             });

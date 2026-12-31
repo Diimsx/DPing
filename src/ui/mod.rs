@@ -12,7 +12,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Margin, RichText, Stroke};
+use eframe::egui::{self, CornerRadius, Margin, RichText, Stroke};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::PCWSTR;
@@ -32,6 +32,8 @@ const UI_WINDOW_TITLE: &str = "DPing — Pendamping Latensi Game";
 const STATUS_POLL_INTERVAL: Duration = Duration::from_millis(1200);
 const BUFFERBLOAT_TARGET_IP: &str = "1.1.1.1";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const SIDEBAR_WIDTH: f32 = 236.0;
+const CONTENT_MAX_WIDTH: f32 = 760.0;
 
 /// Formatted Indonesian status badge copy for the dashboard header.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -153,11 +155,37 @@ pub fn request_elevated_handoff() -> Result<(), String> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum UiTab {
+pub(crate) enum SettingsPage {
     Home,
     Checks,
-    Games,
-    Settings,
+    Vpn,
+    RegisteredGames,
+    Safelist,
+    System,
+    Developer,
+}
+
+impl SettingsPage {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Home => "Beranda",
+            Self::Checks => "Cek Koneksi",
+            Self::Vpn => "VPN & Tunnel",
+            Self::RegisteredGames => "Game Terdaftar",
+            Self::Safelist => "Safelist & Jeda",
+            Self::System => "Perilaku Otomatis",
+            Self::Developer => "Detail Teknis",
+        }
+    }
+}
+
+/// Filters sidebar page visibility by the Discord-style search box.
+pub(crate) fn sidebar_matches(query: &str, label: &str, keywords: &str) -> bool {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return true;
+    }
+    label.to_ascii_lowercase().contains(&q) || keywords.to_ascii_lowercase().contains(&q)
 }
 
 enum BgResult {
@@ -181,6 +209,8 @@ pub(crate) struct DpingUiState {
     pub status: Option<EngineStatusSnapshot>,
     pub daemon_error: Option<String>,
     pub toast: Option<(String, bool)>,
+    pub sidebar_search: String,
+    pub show_manual_game_form: bool,
     pub ai_note_input: String,
     pub ai_reply: Option<String>,
     pub ai_loading: bool,
@@ -208,7 +238,7 @@ pub(crate) struct DpingUiState {
 }
 
 struct DpingUiApp {
-    tab: UiTab,
+    page: SettingsPage,
     state: DpingUiState,
     rx: Receiver<BgResult>,
     tx: mpsc::Sender<BgResult>,
@@ -221,13 +251,15 @@ impl DpingUiApp {
         let config = load_or_default_config(&data_paths.config_path);
         let (tx, rx) = mpsc::channel();
         let mut app = Self {
-            tab: UiTab::Home,
+            page: SettingsPage::Home,
             state: DpingUiState {
                 data_paths,
                 config,
                 status: None,
                 daemon_error: None,
                 toast: None,
+                sidebar_search: String::new(),
+                show_manual_game_form: false,
                 ai_note_input: String::new(),
                 ai_reply: None,
                 ai_loading: false,
@@ -386,7 +418,7 @@ impl DpingUiApp {
                     self.state.daemon_error = Some(err);
                 }
                 BgResult::ConfigSaved(Ok(())) => {
-                    self.state.toast = Some(("Pengaturan berhasil disimpan.".to_string(), false));
+                    self.state.toast = Some(("Pengaturan disimpan.".to_string(), false));
                 }
                 BgResult::ConfigSaved(Err(err)) => {
                     self.state.toast = Some((err, true));
@@ -402,7 +434,7 @@ impl DpingUiApp {
                 }
                 BgResult::TicketSubmitted(Ok(())) => {
                     self.state.toast =
-                        Some(("Tiket tersanitasi berhasil dikirim ke admin.".to_string(), false));
+                        Some(("Tiket tersanitasi dikirim ke admin.".to_string(), false));
                 }
                 BgResult::TicketSubmitted(Err(err)) => {
                     self.state.toast = Some((err, true));
@@ -574,6 +606,243 @@ impl DpingUiApp {
             let _ = tx.send(BgResult::ElevateResult(res));
         });
     }
+
+    fn handle_checks_action(&mut self, act: checks::ChecksAction) {
+        match act {
+            checks::ChecksAction::None => {}
+            checks::ChecksAction::BenchmarkDns => self.trigger_dns_benchmark(),
+            checks::ChecksAction::MeasureBufferbloatIdle => self.trigger_bufferbloat(false),
+            checks::ChecksAction::MeasureBufferbloatLoaded => self.trigger_bufferbloat(true),
+            checks::ChecksAction::CheckWarp => self.trigger_warp_check(),
+            checks::ChecksAction::DisableVpns => {
+                self.state.toast = Some((
+                    "Mematikan layanan & menjeda proses VPN/tunnel...".to_string(),
+                    false,
+                ));
+                self.send_vpn_command(IpcRequest::DisableDetectedVpns);
+            }
+            checks::ChecksAction::RestoreVpns => {
+                self.state.toast = Some((
+                    "Menyalakan kembali layanan & proses VPN/tunnel...".to_string(),
+                    false,
+                ));
+                self.send_vpn_command(IpcRequest::RestoreDisabledVpns);
+            }
+            checks::ChecksAction::Elevate => self.trigger_elevate_handoff(),
+        }
+    }
+
+    fn render_sidebar(&mut self, ui: &mut egui::Ui) {
+        // App identity header (mirrors Discord profile header at top-left).
+        ui.horizontal(|ui| {
+            let (badge_rect, _) =
+                ui.allocate_exact_size(egui::vec2(34.0, 34.0), egui::Sense::hover());
+            let c = badge_rect.center();
+            ui.painter().circle_filled(c, 16.0, theme::ACCENT);
+            theme::paint_icon(ui.painter(), badge_rect, theme::IconKind::Pulse, egui::Color32::WHITE);
+
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 1.0;
+                ui.label(
+                    RichText::new("DPing")
+                        .color(theme::TEXT)
+                        .size(theme::FS_EMPHASIS)
+                        .strong(),
+                );
+                let mode_text = match self.state.status.as_ref().map(|s| s.mode) {
+                    Some(EngineMode::FullAdmin) => {
+                        format!("Mode Admin · v{}", env!("CARGO_PKG_VERSION"))
+                    }
+                    Some(EngineMode::LimitedUserMode) => {
+                        format!("Mode Terbatas · v{}", env!("CARGO_PKG_VERSION"))
+                    }
+                    None => format!("Menghubungkan · v{}", env!("CARGO_PKG_VERSION")),
+                };
+                ui.label(
+                    RichText::new(mode_text)
+                        .color(theme::TEXT_MUTED)
+                        .size(theme::FS_CAPTION),
+                );
+            });
+        });
+
+        ui.add_space(theme::SP_MD);
+
+        // Rounded search bar.
+        egui::Frame::new()
+            .fill(theme::SURFACE_SUBTLE)
+            .stroke(Stroke::new(1.0, theme::BORDER))
+            .corner_radius(CornerRadius::same(theme::R_SM))
+            .inner_margin(Margin::symmetric(8, 5))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let (ir, _) =
+                        ui.allocate_exact_size(egui::vec2(15.0, 15.0), egui::Sense::hover());
+                    theme::paint_icon(ui.painter(), ir, theme::IconKind::Search, theme::TEXT_DIM);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.state.sidebar_search)
+                            .hint_text("Cari pengaturan...")
+                            .frame(egui::Frame::NONE)
+                            .desired_width(f32::INFINITY),
+                    );
+                });
+            });
+
+        ui.add_space(theme::SP_SM);
+
+        let q = self.state.sidebar_search.clone();
+
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            // Section 1: Koneksi
+            let show_home = sidebar_matches(&q, "Beranda", "ping status grafik latency home");
+            let show_checks = sidebar_matches(&q, "Cek Koneksi", "dns bufferbloat warp test");
+            let show_vpn = sidebar_matches(&q, "VPN & Tunnel", "radmin netbird hamachi zerotier warp");
+            if show_home || show_checks || show_vpn {
+                theme::sidebar_section(ui, "Koneksi");
+                if show_home
+                    && theme::sidebar_item(
+                        ui,
+                        theme::IconKind::Home,
+                        "Beranda",
+                        self.page == SettingsPage::Home,
+                    )
+                    .clicked()
+                {
+                    self.page = SettingsPage::Home;
+                }
+                if show_checks
+                    && theme::sidebar_item(
+                        ui,
+                        theme::IconKind::Pulse,
+                        "Cek Koneksi",
+                        self.page == SettingsPage::Checks,
+                    )
+                    .clicked()
+                {
+                    self.page = SettingsPage::Checks;
+                }
+                if show_vpn
+                    && theme::sidebar_item(
+                        ui,
+                        theme::IconKind::Shield,
+                        "VPN & Tunnel",
+                        self.page == SettingsPage::Vpn,
+                    )
+                    .clicked()
+                {
+                    self.page = SettingsPage::Vpn;
+                }
+            }
+
+            // Section 2: Game & Aplikasi
+            let show_games =
+                sidebar_matches(&q, "Game Terdaftar", "valorant cs2 dota roblox daftar game");
+            let show_safe =
+                sidebar_matches(&q, "Safelist & Jeda", "protect suspend discord obs opt-in");
+            if show_games || show_safe {
+                ui.add_space(theme::SP_SM);
+                sidebar_hairline(ui);
+                theme::sidebar_section(ui, "Game & Aplikasi");
+                if show_games {
+                    if theme::sidebar_item(
+                        ui,
+                        theme::IconKind::Gamepad,
+                        "Game Terdaftar",
+                        self.page == SettingsPage::RegisteredGames,
+                    )
+                    .clicked()
+                    {
+                        self.page = SettingsPage::RegisteredGames;
+                    }
+                    if self.page == SettingsPage::RegisteredGames {
+                        theme::sidebar_sub_item(ui, "Game Saat Ini", true);
+                        theme::sidebar_sub_item(ui, "Game Ditambahkan", false);
+                    }
+                }
+                if show_safe
+                    && theme::sidebar_item(
+                        ui,
+                        theme::IconKind::Lock,
+                        "Safelist & Jeda",
+                        self.page == SettingsPage::Safelist,
+                    )
+                    .clicked()
+                {
+                    self.page = SettingsPage::Safelist;
+                }
+            }
+
+            // Section 3: Sistem
+            let show_sys =
+                sidebar_matches(&q, "Perilaku Otomatis", "autostart wifi scan update rilis");
+            let show_dev =
+                sidebar_matches(&q, "Detail Teknis", "developer traceroute etw ai json webhook");
+            if show_sys || show_dev {
+                ui.add_space(theme::SP_SM);
+                sidebar_hairline(ui);
+                theme::sidebar_section(ui, "Sistem");
+                if show_sys
+                    && theme::sidebar_item(
+                        ui,
+                        theme::IconKind::Sliders,
+                        "Perilaku Otomatis",
+                        self.page == SettingsPage::System,
+                    )
+                    .clicked()
+                {
+                    self.page = SettingsPage::System;
+                }
+                if show_dev
+                    && theme::sidebar_item(
+                        ui,
+                        theme::IconKind::Code,
+                        "Detail Teknis",
+                        self.page == SettingsPage::Developer,
+                    )
+                    .clicked()
+                {
+                    self.page = SettingsPage::Developer;
+                }
+            }
+
+            if let Some(status) = &self.state.status {
+                ui.add_space(theme::SP_MD);
+                sidebar_hairline(ui);
+                ui.add_space(theme::SP_SM);
+                let badges = format_status_badges(status);
+                let dot_color = if status.rollback_clean {
+                    theme::OK
+                } else if status.active_game.is_some() || !status.vpn_disabled_names.is_empty() {
+                    theme::INFO
+                } else {
+                    theme::WARN
+                };
+                ui.horizontal_wrapped(|ui| {
+                    theme::status_dot(ui, dot_color, 3.5);
+                    ui.label(
+                        RichText::new(badges.rollback_badge)
+                            .color(theme::TEXT_MUTED)
+                            .size(theme::FS_CAPTION),
+                    );
+                });
+                if status.mode == EngineMode::LimitedUserMode {
+                    ui.add_space(theme::SP_SM);
+                    if theme::sidebar_item(ui, theme::IconKind::Power, "Aktifkan Mode Admin", false)
+                        .clicked()
+                    {
+                        self.trigger_elevate_handoff();
+                    }
+                }
+            }
+        });
+    }
+}
+
+fn sidebar_hairline(ui: &mut egui::Ui) {
+    let w = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 1.0), egui::Sense::hover());
+    ui.painter()
+        .line_segment([rect.left_center(), rect.right_center()], Stroke::new(1.0, theme::BORDER));
 }
 
 impl eframe::App for DpingUiApp {
@@ -584,93 +853,60 @@ impl eframe::App for DpingUiApp {
         }
         ui.ctx().request_repaint_after(Duration::from_millis(250));
 
-        // Fixed top navigation bar with 1px hairline border.
-        egui::Panel::top("dping_top_nav")
+        // Left Discord-style settings navigation rail.
+        egui::Panel::left("dping_sidebar")
+            .exact_size(SIDEBAR_WIDTH)
+            .resizable(false)
             .frame(
                 egui::Frame::new()
-                    .fill(theme::SURFACE)
+                    .fill(theme::SIDEBAR_BG)
                     .stroke(Stroke::new(1.0, theme::BORDER))
-                    .inner_margin(Margin::symmetric(theme::SP_LG as i8, 10)),
+                    .inner_margin(Margin::symmetric(theme::SP_MD as i8, theme::SP_LG as i8)),
+            )
+            .show(ui, |ui| {
+                self.render_sidebar(ui);
+            });
+
+        // Compact top bar inside main pane (shows current section title + live feedback).
+        egui::Panel::top("dping_content_header")
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::BG)
+                    .stroke(Stroke::new(1.0, theme::BORDER))
+                    .inner_margin(Margin::symmetric(theme::SP_XL as i8, 12)),
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("DPing")
+                        RichText::new(self.page.title())
                             .color(theme::TEXT)
-                            .size(theme::FS_HEADING)
+                            .size(theme::FS_EMPHASIS)
                             .strong(),
                     );
-                    ui.add_space(theme::SP_SM);
-                    ui.separator();
-                    ui.add_space(theme::SP_XS);
-
-                    nav_tab(ui, &mut self.tab, UiTab::Home, "Beranda");
-                    nav_tab(ui, &mut self.tab, UiTab::Checks, "Cek Koneksi");
-                    nav_tab(ui, &mut self.tab, UiTab::Games, "Game & Aplikasi");
-                    nav_tab(ui, &mut self.tab, UiTab::Settings, "Detail & Pengaturan");
-
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
-                                .color(theme::TEXT_MUTED)
-                                .size(theme::FS_CAPTION),
-                        );
-                        if let Some(status) = &self.state.status {
-                            let (c, lbl) = match status.mode {
-                                EngineMode::FullAdmin => (theme::OK, "Admin"),
-                                EngineMode::LimitedUserMode => (theme::WARN, "Terbatas"),
-                            };
-                            theme::status_pill(ui, c, lbl);
+                        if let Some((msg, is_err)) = &self.state.toast {
+                            let c = if *is_err { theme::BAD } else { theme::OK };
+                            theme::status_pill(ui, c, msg);
+                        } else if let Some(err) = &self.state.daemon_error {
+                            theme::status_pill(ui, theme::WARN, &format!("Tray offline: {err}"));
                         }
                     });
                 });
             });
 
-        // Fixed bottom status/toast bar.
-        egui::Panel::bottom("dping_bottom_bar")
-            .frame(
-                egui::Frame::new()
-                    .fill(theme::SURFACE)
-                    .stroke(Stroke::new(1.0, theme::BORDER))
-                    .inner_margin(Margin::symmetric(theme::SP_LG as i8, 8)),
-            )
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    if let Some((msg, is_err)) = &self.state.toast {
-                        let color = if *is_err { theme::BAD } else { theme::OK };
-                        theme::status_dot(ui, color, 3.0);
-                        ui.label(RichText::new(msg).color(color).size(theme::FS_LABEL));
-                    } else if let Some(err) = &self.state.daemon_error {
-                        theme::status_dot(ui, theme::WARN, 3.0);
-                        ui.label(
-                            RichText::new(format!("Layanan tray belum terjangkau: {err}"))
-                                .color(theme::WARN)
-                                .size(theme::FS_LABEL),
-                        );
-                    } else {
-                        ui.label(
-                            RichText::new(
-                                "Menutup jendela ini menghentikan render GPU; layanan tray tetap berjalan hening.",
-                            )
-                            .color(theme::TEXT_MUTED)
-                            .size(theme::FS_CAPTION),
-                        );
-                    }
-                });
-            });
-
-        // Scrollable central body only.
+        // Main scrollable right content canvas.
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
                     .fill(theme::BG)
-                    .inner_margin(Margin::symmetric(theme::SP_XL as i8, theme::SP_LG as i8)),
+                    .inner_margin(Margin::symmetric(theme::SP_XL as i8, theme::SP_XL as i8)),
             )
             .show(ui, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    match self.tab {
-                        UiTab::Home => match dashboard::render(ui, &mut self.state) {
+                    let max_w = ui.available_width().min(CONTENT_MAX_WIDTH);
+                    ui.set_max_width(max_w);
+                    match self.page {
+                        SettingsPage::Home => match dashboard::render(ui, &mut self.state) {
                             dashboard::DashboardAction::None => {}
                             dashboard::DashboardAction::Elevate => self.trigger_elevate_handoff(),
                             dashboard::DashboardAction::DisableVpns => {
@@ -688,75 +924,101 @@ impl eframe::App for DpingUiApp {
                                 self.send_vpn_command(IpcRequest::RestoreDisabledVpns);
                             }
                             dashboard::DashboardAction::OpenChecks => {
-                                self.tab = UiTab::Checks;
+                                self.page = SettingsPage::Checks;
+                            }
+                            dashboard::DashboardAction::OpenGames => {
+                                self.page = SettingsPage::RegisteredGames;
+                            }
+                            dashboard::DashboardAction::OpenVpn => {
+                                self.page = SettingsPage::Vpn;
                             }
                         },
-                        UiTab::Checks => match checks::render(ui, &self.state) {
-                            checks::ChecksAction::None => {}
-                            checks::ChecksAction::BenchmarkDns => self.trigger_dns_benchmark(),
-                            checks::ChecksAction::MeasureBufferbloatIdle => {
-                                self.trigger_bufferbloat(false)
+                        SettingsPage::Checks => {
+                            let act = checks::render(ui, &self.state);
+                            self.handle_checks_action(act);
+                        }
+                        SettingsPage::Vpn => {
+                            let act = checks::render_vpn_page(ui, &self.state);
+                            self.handle_checks_action(act);
+                        }
+                        SettingsPage::RegisteredGames => {
+                            match games::render_registered_games(ui, &mut self.state) {
+                                games::GamesAction::None => {}
+                                games::GamesAction::SaveConfig => {
+                                    self.send_config_update(self.state.config.clone());
+                                }
+                                games::GamesAction::OpenSafelist => {
+                                    self.page = SettingsPage::Safelist;
+                                }
+                                games::GamesAction::OpenChecks => {
+                                    self.page = SettingsPage::Checks;
+                                }
                             }
-                            checks::ChecksAction::MeasureBufferbloatLoaded => {
-                                self.trigger_bufferbloat(true)
+                        }
+                        SettingsPage::Safelist => {
+                            match games::render_safelist_page(ui, &mut self.state) {
+                                games::GamesAction::None => {}
+                                games::GamesAction::SaveConfig => {
+                                    self.send_config_update(self.state.config.clone());
+                                }
+                                games::GamesAction::OpenSafelist => {
+                                    self.page = SettingsPage::Safelist;
+                                }
+                                games::GamesAction::OpenChecks => {
+                                    self.page = SettingsPage::Checks;
+                                }
                             }
-                            checks::ChecksAction::CheckWarp => self.trigger_warp_check(),
-                        },
-                        UiTab::Games => match games::render(ui, &mut self.state) {
-                            games::GamesAction::None => {}
-                            games::GamesAction::SaveConfig => {
-                                self.send_config_update(self.state.config.clone());
+                        }
+                        SettingsPage::System => {
+                            match settings::render_system_page(ui, &mut self.state) {
+                                settings::SettingsAction::None => {}
+                                settings::SettingsAction::SaveConfig => {
+                                    self.send_config_update(self.state.config.clone());
+                                }
+                                settings::SettingsAction::ToggleAutostart(enable) => {
+                                    self.send_toggle_autostart(enable);
+                                }
+                                settings::SettingsAction::SubmitAdminTicket => {
+                                    self.send_admin_ticket();
+                                }
+                                settings::SettingsAction::CheckRelease => {
+                                    self.trigger_release_check();
+                                }
+                                settings::SettingsAction::ConsultAi => {
+                                    self.send_ai_consult();
+                                }
+                                settings::SettingsAction::OpenDeveloper => {
+                                    self.page = SettingsPage::Developer;
+                                }
                             }
-                        },
-                        UiTab::Settings => match settings::render(ui, &mut self.state) {
-                            settings::SettingsAction::None => {}
-                            settings::SettingsAction::SaveConfig => {
-                                self.send_config_update(self.state.config.clone());
+                        }
+                        SettingsPage::Developer => {
+                            match settings::render_developer_page(ui, &mut self.state) {
+                                settings::SettingsAction::None => {}
+                                settings::SettingsAction::SaveConfig => {
+                                    self.send_config_update(self.state.config.clone());
+                                }
+                                settings::SettingsAction::ToggleAutostart(enable) => {
+                                    self.send_toggle_autostart(enable);
+                                }
+                                settings::SettingsAction::SubmitAdminTicket => {
+                                    self.send_admin_ticket();
+                                }
+                                settings::SettingsAction::CheckRelease => {
+                                    self.trigger_release_check();
+                                }
+                                settings::SettingsAction::ConsultAi => {
+                                    self.send_ai_consult();
+                                }
+                                settings::SettingsAction::OpenDeveloper => {
+                                    self.page = SettingsPage::Developer;
+                                }
                             }
-                            settings::SettingsAction::ToggleAutostart(enable) => {
-                                self.send_toggle_autostart(enable);
-                            }
-                            settings::SettingsAction::SubmitAdminTicket => {
-                                self.send_admin_ticket();
-                            }
-                            settings::SettingsAction::CheckRelease => {
-                                self.trigger_release_check();
-                            }
-                            settings::SettingsAction::ConsultAi => {
-                                self.send_ai_consult();
-                            }
-                        },
+                        }
                     }
-                    ui.add_space(theme::SP_LG);
+                    ui.add_space(theme::SP_XL);
                 });
             });
-    }
-}
-
-fn nav_tab(ui: &mut egui::Ui, current: &mut UiTab, tab: UiTab, label: &str) {
-    let selected = *current == tab;
-    let fill = if selected {
-        theme::SURFACE_RAISED
-    } else {
-        egui::Color32::TRANSPARENT
-    };
-    let stroke = if selected {
-        Stroke::new(1.0, theme::BORDER_STRONG)
-    } else {
-        Stroke::NONE
-    };
-    let text_color = if selected {
-        theme::TEXT
-    } else {
-        theme::TEXT_MUTED
-    };
-    let btn = egui::Button::new(RichText::new(label).color(text_color).strong())
-        .fill(fill)
-        .stroke(stroke)
-        .corner_radius(egui::CornerRadius::same(theme::R_SM))
-        .min_size(egui::vec2(0.0, 28.0));
-    if ui.add(btn).clicked() {
-        *current = tab;
     }
 }
 
@@ -768,8 +1030,8 @@ pub fn run_ui_window(data_paths: DataPaths) -> Result<(), Box<dyn Error>> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(UI_WINDOW_TITLE)
-            .with_inner_size([960.0, 680.0])
-            .with_min_inner_size([760.0, 520.0]),
+            .with_inner_size([1020.0, 680.0])
+            .with_min_inner_size([800.0, 520.0]),
         ..Default::default()
     };
 
@@ -860,6 +1122,15 @@ mod tests {
             "expected calm VPN-paused badge, got: {}",
             vpn_badges.rollback_badge
         );
+    }
+
+    #[test]
+    fn test_sidebar_matches_filters_label_and_keywords() {
+        assert!(sidebar_matches("", "Beranda", "ping"));
+        assert!(sidebar_matches("VPN", "VPN & Tunnel", "radmin netbird"));
+        assert!(sidebar_matches("radmin", "VPN & Tunnel", "radmin netbird"));
+        assert!(sidebar_matches("ETW", "Detail Teknis", "developer traceroute etw"));
+        assert!(!sidebar_matches("spotify", "Beranda", "ping status grafik"));
     }
 
     #[test]
