@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.2.0)"
+        description: "Release tag (e.g. v0.2.2)"
         required: true
-        default: "v0.2.0"
+        default: "v0.2.2"
 
 permissions:
   contents: write
@@ -56,22 +56,51 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked
 
-      - name: Install WiX Toolset v5
+      - name: Install WiX Toolset v5 and NSIS
         shell: pwsh
-        run: dotnet tool install --global wix --version 5.*
+        run: |
+          dotnet tool install --global wix --version 5.*
+          $wixVer = (wix --version).Trim().Split('+')[0]
+          Write-Host "Detected WiX version: $wixVer"
+          wix extension add -g "WixToolset.UI.wixext/$wixVer"
+          if ($LASTEXITCODE -ne 0) {
+            throw "wix extension add failed with exit code $LASTEXITCODE"
+          }
+          choco install nsis -y --no-progress
+          if ($LASTEXITCODE -ne 0) {
+            throw "choco install nsis failed with exit code $LASTEXITCODE"
+          }
 
-      - name: Build MSI installer and portable binary
+      - name: Build NSIS Setup Wizard, WiX MSI, and portable binary
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           $tag = "${{ steps.ver.outputs.tag }}"
-          $msiVer = "${{ steps.ver.outputs.msi_version }}"
+          $ver = "${{ steps.ver.outputs.msi_version }}"
+          $setupOut = "dist/DPing-$tag-x64-Setup.exe"
           $msiOut = "dist/DPing-$tag-x64.msi"
           $portableOut = "dist/dping-$tag-windows-x64-portable.exe"
 
+          $makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
+          if (-not (Test-Path $makensis)) {
+            $makensis = (Get-Command makensis).Source
+          }
+
+          $root = (Get-Location).Path
+          & $makensis `
+            "/DVERSION=$ver" `
+            "/DBIN_PATH=$root\target\release\dping.exe" `
+            "/DOUT_FILE=$root\$setupOut" `
+            "/DLICENSE_PATH=$root\LICENSE" `
+            "packaging/nsis/dping.nsi"
+          if ($LASTEXITCODE -ne 0) {
+            throw "makensis failed with exit code $LASTEXITCODE"
+          }
+
           wix build packaging/wix/dping.wxs `
             -arch x64 `
-            -d "Version=$msiVer" `
+            -ext WixToolset.UI.wixext `
+            -d "Version=$ver" `
             -d "BinPath=target\release\dping.exe" `
             -o $msiOut
           if ($LASTEXITCODE -ne 0) {
@@ -81,7 +110,7 @@ jobs:
           Copy-Item -Path "target\release\dping.exe" -Destination $portableOut -Force
 
           $hashes = @()
-          foreach ($file in @($msiOut, $portableOut)) {
+          foreach ($file in @($setupOut, $msiOut, $portableOut)) {
             $h = Get-FileHash -Path $file -Algorithm SHA256
             $name = Split-Path -Path $file -Leaf
             $hashes += "$($h.Hash.ToLowerInvariant())  $name"
@@ -101,22 +130,15 @@ jobs:
             Pendamping latensi game Windows yang ringan, aman untuk anti-cheat, dan tanpa driver kernel.
 
             ### Unduhan
-            - **`DPing-${{ steps.ver.outputs.tag }}-x64.msi`** (Rekomendasi): installer Windows dengan shortcut Start Menu & uninstall bersih.
+            - **`DPing-${{ steps.ver.outputs.tag }}-x64-Setup.exe`** *(Rekomendasi — Wizard NSIS)*: installer interaktif dengan langkah **Next → Setuju Lisensi (checkbox) → Pilih Komponen (Shortcut Start Menu/Desktop) → Pilih Folder Install (Browse...) → Jalankan setelah selesai**.
+            - **`DPing-${{ steps.ver.outputs.tag }}-x64.msi`** *(WiX v5 Wizard)*: installer MSI dengan pilihan lisensi dan perubahan direktori (`WixUI_InstallDir`).
             - **`dping-${{ steps.ver.outputs.tag }}-windows-x64-portable.exe`**: versi portabel tanpa instalasi.
             - **`SHA256SUMS.txt`**: checksum SHA-256 untuk verifikasi file.
 
             ### Catatan SmartScreen
             Build open-source ini belum ditandatangani sertifikat code-signing berbayar. Bila Windows menampilkan peringatan SmartScreen, pastikan file diunduh dari halaman Releases resmi `Diimsx/DPing`, lalu pilih **More info → Run anyway**.
-
-            ### Highlight Rilis
-            - Desain ulang total GUI ramah awam dengan sistem desain terpadu (4 tab: **Beranda**, **Cek Koneksi**, **Game & Aplikasi**, **Detail & Pengaturan**).
-            - Diagram jalur langsung **PC Lokal → Router / Wi-Fi → Server Game** & persentil latensi sesi (`p50 / p95 / p99`).
-            - **Uji Bufferbloat** aman (santai vs saat beban), **Benchmark DNS Lokal**, dan deteksi pasif **Cloudflare WARP** (read-only).
-            - Katalog bawaan **22 game populer** tanpa perlu mengetik nama `.exe`.
-            - Deteksi generik VPN/tunnel & tombol **1-klik Matikan / Nyalakan Kembali VPN/Tunnel** dengan rollback atomik `snapshot.json`.
-            - Jeda otomatis scan latar Wi-Fi (WLAN AutoConfig) saat game aktif dengan pemulihan otomatis.
-            - Penanganan data `%LOCALAPPDATA%\DPing` saat dipasang di `Program Files` serta auto-start daemon ketika membuka dari shortcut Start Menu.
           files: |
+            dist/DPing-${{ steps.ver.outputs.tag }}-x64-Setup.exe
             dist/DPing-${{ steps.ver.outputs.tag }}-x64.msi
             dist/dping-${{ steps.ver.outputs.tag }}-windows-x64-portable.exe
             dist/SHA256SUMS.txt

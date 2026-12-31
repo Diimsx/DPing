@@ -42,10 +42,11 @@ Untuk pemeriksaan cepat sebelum bermain, buka tab **Cek Koneksi** untuk menjalan
 **Kebutuhan minimum:** Windows 10 atau Windows 11 (64-bit).
 
 1. Unduh rilis terbaru di halaman **[GitHub Releases](https://github.com/Diimsx/DPing/releases/latest)**:
-   - **`DPing-vX.Y.Z-x64.msi`** *(disarankan)* — installer Windows resmi dengan shortcut Start Menu dan hapus mudah lewat *Installed Apps*.
+   - **`DPing-vX.Y.Z-x64-Setup.exe`** *(disarankan)* — installer wizard interaktif (NSIS) lengkap dengan tombol **Next**, centang persetujuan lisensi, pilihan shortcut Start Menu/Desktop, dan opsi ubah direktori instalasi (`Browse...`).
+   - **`DPing-vX.Y.Z-x64.msi`** — installer MSI (WiX) dengan wizard persetujuan lisensi & pilihan folder instalasi (`WixUI_InstallDir`).
    - **`dping-vX.Y.Z-windows-x64-portable.exe`** — versi portabel tanpa instalasi (data tersimpan di subfolder `data\`).
    - **`SHA256SUMS.txt`** — daftar checksum SHA-256 jika Anda ingin memverifikasi integritas file.
-2. Jalankan installer `.msi` seperti aplikasi Windows biasa, lalu buka **DPing** dari Start Menu.
+2. Jalankan `Setup.exe` (atau `.msi`), ikuti langkah wizard, lalu buka **DPing** dari Start Menu atau Desktop.
 
 > **Catatan Windows SmartScreen:** Karena proyek open-source ini belum memakai sertifikat *code-signing* berbayar, Windows mungkin menampilkan peringatan *"Windows protected your PC"* pada pemakaian pertama. Selama file diunduh langsung dari halaman Releases resmi repositori ini, klik **More info → Run anyway**.
 
