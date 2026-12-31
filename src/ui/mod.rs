@@ -1,16 +1,21 @@
+pub mod checks;
 pub mod dashboard;
-pub mod diagnostics;
+pub mod games;
 pub mod settings;
+pub mod theme;
 
 use std::error::Error;
+use std::net::IpAddr;
+use std::os::windows::process::CommandExt;
+use std::process::Command;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Color32, RichText};
-use windows::core::PCWSTR;
+use eframe::egui::{self, Margin, RichText, Stroke};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows::core::PCWSTR;
 
 use crate::config::AppConfig;
 use crate::engine::{EngineMode, EngineStatusSnapshot};
@@ -18,11 +23,15 @@ use crate::integrations::{ReleaseInfo, check_latest_release};
 use crate::ipc::{DPING_PIPE_NAME, IpcRequest, IpcResponse, send_pipe_request};
 use crate::storage::DataPaths;
 use crate::tray::{is_daemon_running, load_or_default_config, save_config_atomic, tray_tooltip};
-use crate::win::adapter::DEFAULT_DNS_CANDIDATES;
+use crate::win::adapter::{
+    DEFAULT_DNS_CANDIDATES, WarpState, detect_warp_status, measure_burst_p50,
+};
 use crate::win::{AdapterAuditor, WinAdapterAuditor, to_wide_null};
 
 const UI_WINDOW_TITLE: &str = "DPing — Pendamping Latensi Game";
 const STATUS_POLL_INTERVAL: Duration = Duration::from_millis(1200);
+const BUFFERBLOAT_TARGET_IP: &str = "1.1.1.1";
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Formatted Indonesian status badge copy for the dashboard header.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,7 +46,7 @@ pub fn format_status_badges(status: &EngineStatusSnapshot) -> StatusBadges {
     let mode_banner = match status.mode {
         EngineMode::FullAdmin => None,
         EngineMode::LimitedUserMode => Some(
-            "Mode Terbatas (Butuh Izin Admin untuk Analisa Penuh: ETW, atribusi per aplikasi, dan perbaikan otomatis nonaktif)."
+            "Mode Terbatas: analisa per aplikasi (ETW) dan perbaikan otomatis membutuhkan izin Admin."
                 .to_string(),
         ),
     };
@@ -87,6 +96,22 @@ pub fn relaunch_elevated() -> Result<(), String> {
     Ok(())
 }
 
+/// Ensures the background tray daemon is running when a user launches `dping.exe --ui` directly.
+fn ensure_daemon_running() {
+    if is_daemon_running() {
+        return;
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = Command::new(exe).creation_flags(CREATE_NO_WINDOW).spawn();
+        for _ in 0..10 {
+            if is_daemon_running() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
 fn elevate_with_handoff_hooks<S, W, R>(
     shutdown_daemon: S,
     wait_for_exit: W,
@@ -129,8 +154,9 @@ pub fn request_elevated_handoff() -> Result<(), String> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UiTab {
-    Dashboard,
-    Diagnostics,
+    Home,
+    Checks,
+    Games,
     Settings,
 }
 
@@ -143,6 +169,9 @@ enum BgResult {
     ReleaseCheck(Result<Option<ReleaseInfo>, String>),
     ElevateResult(Result<(), String>),
     DnsBenchResult(Vec<(String, Option<f32>)>),
+    BufferbloatIdle(Option<f32>),
+    BufferbloatLoaded(Option<f32>),
+    WarpStatus(WarpState),
     VpnAction(Result<String, String>),
 }
 
@@ -155,6 +184,7 @@ pub(crate) struct DpingUiState {
     pub ai_note_input: String,
     pub ai_reply: Option<String>,
     pub ai_loading: bool,
+    pub game_search: String,
     pub new_game_name: String,
     pub new_game_exe: String,
     pub new_game_launcher: String,
@@ -169,6 +199,12 @@ pub(crate) struct DpingUiState {
     pub plot_session_id: Option<String>,
     pub dns_benchmark: Vec<(String, Option<f32>)>,
     pub dns_benchmark_loading: bool,
+    pub bb_idle_ms: Option<f32>,
+    pub bb_loaded_ms: Option<f32>,
+    pub bb_idle_loading: bool,
+    pub bb_loaded_loading: bool,
+    pub warp_state: Option<WarpState>,
+    pub warp_loading: bool,
 }
 
 struct DpingUiApp {
@@ -185,7 +221,7 @@ impl DpingUiApp {
         let config = load_or_default_config(&data_paths.config_path);
         let (tx, rx) = mpsc::channel();
         let mut app = Self {
-            tab: UiTab::Dashboard,
+            tab: UiTab::Home,
             state: DpingUiState {
                 data_paths,
                 config,
@@ -195,6 +231,7 @@ impl DpingUiApp {
                 ai_note_input: String::new(),
                 ai_reply: None,
                 ai_loading: false,
+                game_search: String::new(),
                 new_game_name: String::new(),
                 new_game_exe: String::new(),
                 new_game_launcher: String::new(),
@@ -209,6 +246,12 @@ impl DpingUiApp {
                 plot_session_id: None,
                 dns_benchmark: Vec::new(),
                 dns_benchmark_loading: false,
+                bb_idle_ms: None,
+                bb_loaded_ms: None,
+                bb_idle_loading: false,
+                bb_loaded_loading: false,
+                warp_state: None,
+                warp_loading: false,
             },
             rx,
             tx,
@@ -243,16 +286,14 @@ impl DpingUiApp {
         let tx = self.tx.clone();
         let cfg_path = self.state.data_paths.config_path.clone();
         thread::spawn(move || {
-            let res = match send_pipe_request(DPING_PIPE_NAME, &IpcRequest::UpdateConfig(cfg.clone())) {
-                Ok(IpcResponse::ConfigUpdated) => Ok(()),
-                Ok(IpcResponse::Error(msg)) => Err(msg),
-                Ok(_) => Err("Respons tidak terduga saat menyimpan pengaturan.".to_string()),
-                Err(_) => {
-                    // Fallback: persist locally even when daemon is offline.
-                    save_config_atomic(&cfg_path, &cfg)
-                        .map_err(|e| format!("Daemon offline & gagal simpan config.json: {e}"))
-                }
-            };
+            let res =
+                match send_pipe_request(DPING_PIPE_NAME, &IpcRequest::UpdateConfig(cfg.clone())) {
+                    Ok(IpcResponse::ConfigUpdated) => Ok(()),
+                    Ok(IpcResponse::Error(msg)) => Err(msg),
+                    Ok(_) => Err("Respons tidak terduga saat menyimpan pengaturan.".to_string()),
+                    Err(_) => save_config_atomic(&cfg_path, &cfg)
+                        .map_err(|e| format!("Daemon offline & gagal simpan config.json: {e}")),
+                };
             let _ = tx.send(BgResult::ConfigSaved(res));
         });
     }
@@ -410,6 +451,34 @@ impl DpingUiApp {
                     self.state.dns_benchmark = results;
                     self.state.toast = Some(("Benchmark DNS selesai.".to_string(), false));
                 }
+                BgResult::BufferbloatIdle(res) => {
+                    self.state.bb_idle_loading = false;
+                    self.state.bb_idle_ms = res;
+                    self.state.toast = Some((
+                        if res.is_some() {
+                            "Pengukuran ping santai selesai.".to_string()
+                        } else {
+                            "Ping santai tidak menerima balasan.".to_string()
+                        },
+                        res.is_none(),
+                    ));
+                }
+                BgResult::BufferbloatLoaded(res) => {
+                    self.state.bb_loaded_loading = false;
+                    self.state.bb_loaded_ms = res;
+                    self.state.toast = Some((
+                        if res.is_some() {
+                            "Pengukuran ping saat beban selesai.".to_string()
+                        } else {
+                            "Ping saat beban tidak menerima balasan.".to_string()
+                        },
+                        res.is_none(),
+                    ));
+                }
+                BgResult::WarpStatus(ws) => {
+                    self.state.warp_loading = false;
+                    self.state.warp_state = Some(ws);
+                }
                 BgResult::VpnAction(Ok(msg)) => {
                     self.state.toast = Some((msg, false));
                     self.trigger_poll();
@@ -442,7 +511,7 @@ impl DpingUiApp {
         self.state.dns_benchmark_loading = true;
         let tx = self.tx.clone();
         thread::spawn(move || {
-            let candidates: Vec<std::net::IpAddr> = DEFAULT_DNS_CANDIDATES
+            let candidates: Vec<IpAddr> = DEFAULT_DNS_CANDIDATES
                 .iter()
                 .filter_map(|s| s.parse().ok())
                 .collect();
@@ -458,6 +527,39 @@ impl DpingUiApp {
                 (None, None) => a.0.cmp(&b.0),
             });
             let _ = tx.send(BgResult::DnsBenchResult(results));
+        });
+    }
+
+    fn trigger_bufferbloat(&mut self, loaded: bool) {
+        if self.state.bb_idle_loading || self.state.bb_loaded_loading {
+            return;
+        }
+        if loaded {
+            self.state.bb_loaded_loading = true;
+        } else {
+            self.state.bb_idle_loading = true;
+        }
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let target: IpAddr = BUFFERBLOAT_TARGET_IP.parse().unwrap();
+            let p50 = measure_burst_p50(target, 8);
+            let _ = tx.send(if loaded {
+                BgResult::BufferbloatLoaded(p50)
+            } else {
+                BgResult::BufferbloatIdle(p50)
+            });
+        });
+    }
+
+    fn trigger_warp_check(&mut self) {
+        if self.state.warp_loading {
+            return;
+        }
+        self.state.warp_loading = true;
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let state = detect_warp_status();
+            let _ = tx.send(BgResult::WarpStatus(state));
         });
     }
 
@@ -482,106 +584,192 @@ impl eframe::App for DpingUiApp {
         }
         ui.ctx().request_repaint_after(Duration::from_millis(250));
 
-        egui::Panel::top("dping_top_nav").show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.heading(RichText::new("DPing").strong());
-                ui.separator();
-                ui.selectable_value(&mut self.tab, UiTab::Dashboard, "Dasbor & Grafik");
-                ui.selectable_value(&mut self.tab, UiTab::Diagnostics, "Detail 4-Langkah & AI");
-                ui.selectable_value(&mut self.tab, UiTab::Settings, "Pengaturan & Log Admin");
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        // Fixed top navigation bar with 1px hairline border.
+        egui::Panel::top("dping_top_nav")
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::SURFACE)
+                    .stroke(Stroke::new(1.0, theme::BORDER))
+                    .inner_margin(Margin::symmetric(theme::SP_LG as i8, 10)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
-                            .color(Color32::GRAY)
-                            .small(),
+                        RichText::new("DPing")
+                            .color(theme::TEXT)
+                            .size(theme::FS_HEADING)
+                            .strong(),
                     );
+                    ui.add_space(theme::SP_SM);
+                    ui.separator();
+                    ui.add_space(theme::SP_XS);
+
+                    nav_tab(ui, &mut self.tab, UiTab::Home, "Beranda");
+                    nav_tab(ui, &mut self.tab, UiTab::Checks, "Cek Koneksi");
+                    nav_tab(ui, &mut self.tab, UiTab::Games, "Game & Aplikasi");
+                    nav_tab(ui, &mut self.tab, UiTab::Settings, "Detail & Pengaturan");
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                                .color(theme::TEXT_MUTED)
+                                .size(theme::FS_CAPTION),
+                        );
+                        if let Some(status) = &self.state.status {
+                            let (c, lbl) = match status.mode {
+                                EngineMode::FullAdmin => (theme::OK, "Admin"),
+                                EngineMode::LimitedUserMode => (theme::WARN, "Terbatas"),
+                            };
+                            theme::status_pill(ui, c, lbl);
+                        }
+                    });
                 });
             });
-        });
 
-        egui::Panel::bottom("dping_bottom_bar").show(ui, |ui| {
-            ui.horizontal(|ui| {
-                if let Some((msg, is_err)) = &self.state.toast {
-                    let color = if *is_err {
-                        Color32::from_rgb(231, 76, 60)
+        // Fixed bottom status/toast bar.
+        egui::Panel::bottom("dping_bottom_bar")
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::SURFACE)
+                    .stroke(Stroke::new(1.0, theme::BORDER))
+                    .inner_margin(Margin::symmetric(theme::SP_LG as i8, 8)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if let Some((msg, is_err)) = &self.state.toast {
+                        let color = if *is_err { theme::BAD } else { theme::OK };
+                        theme::status_dot(ui, color, 3.0);
+                        ui.label(RichText::new(msg).color(color).size(theme::FS_LABEL));
+                    } else if let Some(err) = &self.state.daemon_error {
+                        theme::status_dot(ui, theme::WARN, 3.0);
+                        ui.label(
+                            RichText::new(format!("Layanan tray belum terjangkau: {err}"))
+                                .color(theme::WARN)
+                                .size(theme::FS_LABEL),
+                        );
                     } else {
-                        Color32::from_rgb(46, 204, 113)
-                    };
-                    ui.label(RichText::new(msg).color(color));
-                } else if let Some(err) = &self.state.daemon_error {
-                    ui.label(
-                        RichText::new(format!("Layanan tray belum terjangkau: {err}"))
-                            .color(Color32::from_rgb(241, 196, 15)),
-                    );
-                } else {
-                    ui.label(
-                        RichText::new("Mode jendela UI terpisah — menutup jendela membebaskan GPU sepenuhnya.")
-                            .color(Color32::GRAY)
-                            .small(),
-                    );
-                }
+                        ui.label(
+                            RichText::new(
+                                "Menutup jendela ini menghentikan render GPU; layanan tray tetap berjalan hening.",
+                            )
+                            .color(theme::TEXT_MUTED)
+                            .size(theme::FS_CAPTION),
+                        );
+                    }
+                });
             });
-        });
 
-        egui::CentralPanel::default().show(ui, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| match self.tab {
-                UiTab::Dashboard => {
-                    match dashboard::render(ui, &mut self.state) {
-                        dashboard::DashboardAction::None => {}
-                        dashboard::DashboardAction::Elevate => self.trigger_elevate_handoff(),
-                        dashboard::DashboardAction::DisableVpns => {
-                            self.state.toast = Some((
-                                "Mematikan layanan & menjeda proses VPN/tunnel...".to_string(),
-                                false,
-                            ));
-                            self.send_vpn_command(IpcRequest::DisableDetectedVpns);
-                        }
-                        dashboard::DashboardAction::RestoreVpns => {
-                            self.state.toast = Some((
-                                "Menyalakan kembali layanan & proses VPN/tunnel...".to_string(),
-                                false,
-                            ));
-                            self.send_vpn_command(IpcRequest::RestoreDisabledVpns);
-                        }
+        // Scrollable central body only.
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::BG)
+                    .inner_margin(Margin::symmetric(theme::SP_XL as i8, theme::SP_LG as i8)),
+            )
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    match self.tab {
+                        UiTab::Home => match dashboard::render(ui, &mut self.state) {
+                            dashboard::DashboardAction::None => {}
+                            dashboard::DashboardAction::Elevate => self.trigger_elevate_handoff(),
+                            dashboard::DashboardAction::DisableVpns => {
+                                self.state.toast = Some((
+                                    "Mematikan layanan & menjeda proses VPN/tunnel...".to_string(),
+                                    false,
+                                ));
+                                self.send_vpn_command(IpcRequest::DisableDetectedVpns);
+                            }
+                            dashboard::DashboardAction::RestoreVpns => {
+                                self.state.toast = Some((
+                                    "Menyalakan kembali layanan & proses VPN/tunnel...".to_string(),
+                                    false,
+                                ));
+                                self.send_vpn_command(IpcRequest::RestoreDisabledVpns);
+                            }
+                            dashboard::DashboardAction::OpenChecks => {
+                                self.tab = UiTab::Checks;
+                            }
+                        },
+                        UiTab::Checks => match checks::render(ui, &self.state) {
+                            checks::ChecksAction::None => {}
+                            checks::ChecksAction::BenchmarkDns => self.trigger_dns_benchmark(),
+                            checks::ChecksAction::MeasureBufferbloatIdle => {
+                                self.trigger_bufferbloat(false)
+                            }
+                            checks::ChecksAction::MeasureBufferbloatLoaded => {
+                                self.trigger_bufferbloat(true)
+                            }
+                            checks::ChecksAction::CheckWarp => self.trigger_warp_check(),
+                        },
+                        UiTab::Games => match games::render(ui, &mut self.state) {
+                            games::GamesAction::None => {}
+                            games::GamesAction::SaveConfig => {
+                                self.send_config_update(self.state.config.clone());
+                            }
+                        },
+                        UiTab::Settings => match settings::render(ui, &mut self.state) {
+                            settings::SettingsAction::None => {}
+                            settings::SettingsAction::SaveConfig => {
+                                self.send_config_update(self.state.config.clone());
+                            }
+                            settings::SettingsAction::ToggleAutostart(enable) => {
+                                self.send_toggle_autostart(enable);
+                            }
+                            settings::SettingsAction::SubmitAdminTicket => {
+                                self.send_admin_ticket();
+                            }
+                            settings::SettingsAction::CheckRelease => {
+                                self.trigger_release_check();
+                            }
+                            settings::SettingsAction::ConsultAi => {
+                                self.send_ai_consult();
+                            }
+                        },
                     }
-                }
-                UiTab::Diagnostics => {
-                    match diagnostics::render(ui, &mut self.state) {
-                        diagnostics::DiagnosticsAction::None => {}
-                        diagnostics::DiagnosticsAction::ConsultAi => self.send_ai_consult(),
-                        diagnostics::DiagnosticsAction::BenchmarkDns => self.trigger_dns_benchmark(),
-                    }
-                }
-                UiTab::Settings => {
-                    let action = settings::render(ui, &mut self.state);
-                    match action {
-                        settings::SettingsAction::None => {}
-                        settings::SettingsAction::SaveConfig => {
-                            self.send_config_update(self.state.config.clone());
-                        }
-                        settings::SettingsAction::ToggleAutostart(enable) => {
-                            self.send_toggle_autostart(enable);
-                        }
-                        settings::SettingsAction::SubmitAdminTicket => {
-                            self.send_admin_ticket();
-                        }
-                        settings::SettingsAction::CheckRelease => {
-                            self.trigger_release_check();
-                        }
-                    }
-                }
+                    ui.add_space(theme::SP_LG);
+                });
             });
-        });
     }
 }
 
-/// Opens the lazy-spawned `eframe` diagnostics & settings window communicating with the daemon.
+fn nav_tab(ui: &mut egui::Ui, current: &mut UiTab, tab: UiTab, label: &str) {
+    let selected = *current == tab;
+    let fill = if selected {
+        theme::SURFACE_RAISED
+    } else {
+        egui::Color32::TRANSPARENT
+    };
+    let stroke = if selected {
+        Stroke::new(1.0, theme::BORDER_STRONG)
+    } else {
+        Stroke::NONE
+    };
+    let text_color = if selected {
+        theme::TEXT
+    } else {
+        theme::TEXT_MUTED
+    };
+    let btn = egui::Button::new(RichText::new(label).color(text_color).strong())
+        .fill(fill)
+        .stroke(stroke)
+        .corner_radius(egui::CornerRadius::same(theme::R_SM))
+        .min_size(egui::vec2(0.0, 28.0));
+    if ui.add(btn).clicked() {
+        *current = tab;
+    }
+}
+
+/// Opens the lazy-spawned `eframe` diagnostics & settings window, auto-starting the tray daemon
+/// if it is not already running so first-time Start Menu launches connect right away.
 pub fn run_ui_window(data_paths: DataPaths) -> Result<(), Box<dyn Error>> {
+    ensure_daemon_running();
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(UI_WINDOW_TITLE)
-            .with_inner_size([920.0, 640.0])
-            .with_min_inner_size([720.0, 500.0]),
+            .with_inner_size([960.0, 680.0])
+            .with_min_inner_size([760.0, 520.0]),
         ..Default::default()
     };
 
@@ -589,7 +777,7 @@ pub fn run_ui_window(data_paths: DataPaths) -> Result<(), Box<dyn Error>> {
         UI_WINDOW_TITLE,
         options,
         Box::new(move |cc| {
-            cc.egui_ctx.set_visuals(egui::Visuals::dark());
+            theme::apply_theme(&cc.egui_ctx);
             Ok(Box::new(DpingUiApp::new(data_paths)))
         }),
     )?;
