@@ -40,6 +40,14 @@ pub struct RemoteEndpoint {
     pub remote_port: u16,
 }
 
+/// Metadata describing an active Windows service retrieved from SCM.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunningServiceInfo {
+    pub name: String,
+    pub display_name: String,
+    pub pid: u32,
+}
+
 /// Backup state returned when applying ActiveStore QoS policies and NLA override.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QosApplyBackup {
@@ -141,6 +149,14 @@ pub trait SystemMutator: Send + Sync {
     ) -> Result<(), WinMutateError>;
     fn pause_update_services(&self) -> Result<Vec<ServiceBackup>, WinMutateError>;
     fn restore_services(&self, backups: &[ServiceBackup]) -> Result<(), WinMutateError>;
+    /// Enumerates currently running Win32 services (name, display name, PID).
+    fn list_running_services(&self) -> Result<Vec<RunningServiceInfo>, WinMutateError> {
+        Ok(Vec::new())
+    }
+    /// Stops the named running services best-effort, returning `(stopped_backups, failed_names)`.
+    fn stop_services_best_effort(&self, _names: &[String]) -> (Vec<ServiceBackup>, Vec<String>) {
+        (Vec::new(), Vec::new())
+    }
     fn lower_process_priority(&self, pid: u32) -> Result<(), WinMutateError>;
     fn suspend_process(
         &self,

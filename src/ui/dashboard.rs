@@ -5,9 +5,15 @@ use crate::engine::TrayIndicator;
 
 use super::{DpingUiState, format_status_badges};
 
-/// Returns `true` when the user clicks `"Aktifkan Mode Penuh (1x UAC)"`.
-pub(crate) fn render(ui: &mut egui::Ui, state: &mut DpingUiState) -> bool {
-    let mut request_elevate = false;
+pub(crate) enum DashboardAction {
+    None,
+    Elevate,
+    DisableVpns,
+    RestoreVpns,
+}
+
+pub(crate) fn render(ui: &mut egui::Ui, state: &mut DpingUiState) -> DashboardAction {
+    let mut action = DashboardAction::None;
     let Some(status) = state.status.clone() else {
         ui.heading("Dasbor Latensi");
         ui.add_space(8.0);
@@ -16,7 +22,7 @@ pub(crate) fn render(ui: &mut egui::Ui, state: &mut DpingUiState) -> bool {
             ui.add_space(6.0);
             ui.label(RichText::new(err).color(Color32::from_rgb(241, 196, 15)));
         }
-        return false;
+        return action;
     };
 
     let badges = format_status_badges(&status);
@@ -30,7 +36,7 @@ pub(crate) fn render(ui: &mut egui::Ui, state: &mut DpingUiState) -> bool {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(banner).color(Color32::from_rgb(255, 224, 130)).strong());
                     if ui.button("Aktifkan Mode Penuh (1x UAC)").clicked() {
-                        request_elevate = true;
+                        action = DashboardAction::Elevate;
                     }
                 });
             });
@@ -55,7 +61,7 @@ pub(crate) fn render(ui: &mut egui::Ui, state: &mut DpingUiState) -> bool {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let rb_color = if status.rollback_clean {
                 Color32::from_rgb(46, 204, 113)
-            } else if status.active_game.is_some() {
+            } else if status.active_game.is_some() || !status.vpn_disabled_names.is_empty() {
                 Color32::from_rgb(100, 181, 246)
             } else {
                 Color32::from_rgb(241, 196, 15)
@@ -196,20 +202,62 @@ pub(crate) fn render(ui: &mut egui::Ui, state: &mut DpingUiState) -> bool {
     }
 
     ui.add_space(12.0);
-    if !status.recommended_actions.is_empty() {
+    let has_vpn_advice = status.recommended_actions.iter().any(|r| {
+        let low = r.to_ascii_lowercase();
+        low.contains("vpn") || low.contains("tunnel")
+    });
+    if !status.recommended_actions.is_empty() || !status.vpn_disabled_names.is_empty() {
         egui::Frame::new()
             .fill(Color32::from_rgb(56, 46, 22))
             .inner_margin(10.0)
             .corner_radius(6.0)
             .show(ui, |ui| {
-                ui.label(
-                    RichText::new("Diagnosa & Tindakan Disarankan:")
-                        .color(Color32::from_rgb(255, 224, 130))
-                        .strong(),
-                );
-                for rec in &status.recommended_actions {
-                    ui.label(format!("• {rec}"));
+                if !status.recommended_actions.is_empty() {
+                    ui.label(
+                        RichText::new("Diagnosa & Tindakan Disarankan:")
+                            .color(Color32::from_rgb(255, 224, 130))
+                            .strong(),
+                    );
+                    for rec in &status.recommended_actions {
+                        ui.label(format!("• {rec}"));
+                    }
+                    ui.add_space(6.0);
                 }
+
+                if !status.vpn_disabled_names.is_empty() {
+                    ui.label(
+                        RichText::new(format!(
+                            "VPN/tunnel sedang dimatikan DPing ({}): {}",
+                            status.vpn_disabled_names.len(),
+                            status.vpn_disabled_names.join(", ")
+                        ))
+                        .color(Color32::from_rgb(130, 200, 255))
+                        .small(),
+                    );
+                    ui.add_space(4.0);
+                }
+
+                ui.horizontal(|ui| {
+                    if has_vpn_advice {
+                        if ui
+                            .button("Matikan Semua VPN/Tunnel")
+                            .clicked()
+                        {
+                            action = DashboardAction::DisableVpns;
+                        }
+                    }
+                    if !status.vpn_disabled_names.is_empty() {
+                        if ui
+                            .button(format!(
+                                "Nyalakan Kembali VPN/Tunnel ({})",
+                                status.vpn_disabled_names.len()
+                            ))
+                            .clicked()
+                        {
+                            action = DashboardAction::RestoreVpns;
+                        }
+                    }
+                });
             });
         ui.add_space(10.0);
     }
@@ -233,7 +281,7 @@ pub(crate) fn render(ui: &mut egui::Ui, state: &mut DpingUiState) -> bool {
         }
     }
 
-    request_elevate
+    action
 }
 
 fn build_plot_series(

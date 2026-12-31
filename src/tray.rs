@@ -5,7 +5,7 @@ use std::mem::size_of;
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -309,6 +309,13 @@ fn build_tray_icon(indicator: TrayIndicator) -> Result<Icon, Box<dyn Error>> {
     Ok(Icon::from_rgba(rgba, ICON_SIZE as u32, ICON_SIZE as u32)?)
 }
 
+enum VpnControlCmd {
+    DisableAll,
+    RestoreAll,
+}
+
+type VpnCmdRequest = (VpnControlCmd, mpsc::Sender<Result<String, String>>);
+
 fn initial_status(cfg_elevated: bool) -> EngineStatusSnapshot {
     EngineStatusSnapshot {
         mode: if cfg_elevated {
@@ -325,6 +332,7 @@ fn initial_status(cfg_elevated: bool) -> EngineStatusSnapshot {
         wifi_scan_paused: false,
         status_headline: tray_tooltip(TrayIndicator::IdleGray).to_string(),
         recommended_actions: Vec::new(),
+        vpn_disabled_names: Vec::new(),
         latest_report: None,
     }
 }
@@ -348,6 +356,8 @@ pub fn run_tray_daemon(data_paths: DataPaths) -> Result<(), Box<dyn Error>> {
     let pending_cfg: Arc<Mutex<Option<AppConfig>>> = Arc::new(Mutex::new(None));
     let shared_status = Arc::new(Mutex::new(initial_status(elevated)));
     let shutdown_flag = Arc::new(AtomicBool::new(false));
+    let (vpn_tx, vpn_rx) = mpsc::channel::<VpnCmdRequest>();
+    let ipc_vpn_tx = Arc::new(Mutex::new(vpn_tx));
 
     // Spawn engine worker thread (zero GUI/GPU overhead).
     let engine_cfg = initial_cfg;
@@ -402,6 +412,16 @@ pub fn run_tray_daemon(data_paths: DataPaths) -> Result<(), Box<dyn Error>> {
                 while waited < sleep_ms {
                     if engine_shutdown.load(Ordering::SeqCst) || SESSION_ENDING.load(Ordering::SeqCst) {
                         break;
+                    }
+                    while let Ok((cmd, reply_tx)) = vpn_rx.try_recv() {
+                        let result = match cmd {
+                            VpnControlCmd::DisableAll => engine.disable_detected_vpn_tunnels(),
+                            VpnControlCmd::RestoreAll => engine.restore_disabled_vpn_tunnels(),
+                        };
+                        if let Ok(mut guard) = engine_status_out.lock() {
+                            *guard = engine.status_snapshot();
+                        }
+                        let _ = reply_tx.send(result);
                     }
                     thread::sleep(Duration::from_millis(50));
                     waited += 50;
@@ -528,6 +548,28 @@ pub fn run_tray_daemon(data_paths: DataPaths) -> Result<(), Box<dyn Error>> {
                 }
             }
             IpcResponse::AutostartUpdated(enable)
+        }
+        IpcRequest::DisableDetectedVpns | IpcRequest::RestoreDisabledVpns => {
+            let cmd = if matches!(req, IpcRequest::DisableDetectedVpns) {
+                VpnControlCmd::DisableAll
+            } else {
+                VpnControlCmd::RestoreAll
+            };
+            let (reply_tx, reply_rx) = mpsc::channel();
+            let send_ok = ipc_vpn_tx
+                .lock()
+                .ok()
+                .is_some_and(|tx| tx.send((cmd, reply_tx)).is_ok());
+            if !send_ok {
+                return IpcResponse::Error("layanan engine tidak merespons".to_string());
+            }
+            match reply_rx.recv_timeout(Duration::from_secs(15)) {
+                Ok(Ok(msg)) => IpcResponse::VpnActionResult(msg),
+                Ok(Err(err)) => IpcResponse::Error(err),
+                Err(_) => IpcResponse::Error(
+                    "batas waktu pengendalian layanan VPN/tunnel habis".to_string(),
+                ),
+            }
         }
         IpcRequest::ShutdownDaemon => IpcResponse::Ack,
     })?;

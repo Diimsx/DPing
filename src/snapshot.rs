@@ -61,14 +61,20 @@ pub struct SystemSnapshot {
     pub dns_backup: Option<DnsBackup>,
     #[serde(default)]
     pub wifi_autoconf_backup: Option<WifiAutoconfBackup>,
+    #[serde(default)]
+    pub vpn_services: Vec<ServiceBackup>,
+    #[serde(default)]
+    pub suspended_vpn_processes: Vec<SuspendedProcessRecord>,
 }
 
 /// Deterministic recovery actions computed from a persisted snapshot and live process table.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecoveryPlan {
     pub resume_pids: Vec<u32>,
+    pub resume_vpn_pids: Vec<u32>,
     pub skipped_recycled_pids: Vec<u32>,
     pub services_to_restore: Vec<ServiceBackup>,
+    pub vpn_services_to_restore: Vec<ServiceBackup>,
     pub dns_to_restore: Option<DnsBackup>,
     pub wifi_autoconf_to_restore: Option<WifiAutoconfBackup>,
     pub clear_qos: bool,
@@ -161,6 +167,7 @@ pub fn clear_snapshot(path: &Path) -> io::Result<()> {
 /// `pid + creation_time_100ns + image_name.eq_ignore_ascii_case`.
 pub fn plan_crash_recovery(snap: &SystemSnapshot, live: &[LiveProcessInfo]) -> RecoveryPlan {
     let mut resume_pids = Vec::new();
+    let mut resume_vpn_pids = Vec::new();
     let mut skipped_recycled_pids = Vec::new();
 
     for rec in &snap.suspended_processes {
@@ -178,10 +185,27 @@ pub fn plan_crash_recovery(snap: &SystemSnapshot, live: &[LiveProcessInfo]) -> R
         }
     }
 
+    for rec in &snap.suspended_vpn_processes {
+        let target_name = exe_basename(&rec.image_name);
+        let exact_match = live.iter().any(|proc_info| {
+            proc_info.pid == rec.pid
+                && proc_info.creation_time_100ns == rec.creation_time_100ns
+                && exe_basename(&proc_info.name).eq_ignore_ascii_case(target_name)
+        });
+
+        if exact_match {
+            resume_vpn_pids.push(rec.pid);
+        } else {
+            skipped_recycled_pids.push(rec.pid);
+        }
+    }
+
     RecoveryPlan {
         resume_pids,
+        resume_vpn_pids,
         skipped_recycled_pids,
         services_to_restore: snap.services.clone(),
+        vpn_services_to_restore: snap.vpn_services.clone(),
         dns_to_restore: snap.dns_backup.clone(),
         wifi_autoconf_to_restore: snap.wifi_autoconf_backup.clone(),
         clear_qos: !snap.qos_policies_created.is_empty() || snap.previous_nla_value.is_some(),
@@ -237,6 +261,8 @@ mod tests {
                 previous_ipv4_dns: vec!["192.168.1.1".to_string()],
             }),
             wifi_autoconf_backup: None,
+            vpn_services: Vec::new(),
+            suspended_vpn_processes: Vec::new(),
         };
 
         let live = vec![
@@ -322,6 +348,8 @@ mod tests {
             adapter_power_tweak: Some(("eth0".to_string(), "1".to_string())),
             dns_backup: None,
             wifi_autoconf_backup: None,
+            vpn_services: Vec::new(),
+            suspended_vpn_processes: Vec::new(),
         };
 
         save_snapshot_atomic(&snap_path, &snap).expect("save snapshot");
@@ -361,5 +389,63 @@ mod tests {
         };
         let plan = plan_crash_recovery(&snap, &[]);
         assert_eq!(plan.wifi_autoconf_to_restore, Some(backup));
+    }
+
+    #[test]
+    fn test_crash_recovery_includes_vpn_services_and_suspended_vpn_processes() {
+        let old_json = r#"{
+            "session_active": false,
+            "session_id": "vpn-legacy",
+            "created_at_epoch_s": 1,
+            "qos_policies_created": [],
+            "previous_nla_value": null,
+            "services": [],
+            "suspended_processes": [],
+            "adapter_power_tweak": null,
+            "dns_backup": null
+        }"#;
+        let legacy: SystemSnapshot = serde_json::from_str(old_json).unwrap();
+        assert!(legacy.vpn_services.is_empty());
+        assert!(legacy.suspended_vpn_processes.is_empty());
+
+        let snap = SystemSnapshot {
+            vpn_services: vec![ServiceBackup {
+                name: "RvControlSvc".to_string(),
+                previous_state: "Running".to_string(),
+                previous_start_type: None,
+            }],
+            suspended_vpn_processes: vec![
+                SuspendedProcessRecord {
+                    pid: 7001,
+                    creation_time_100ns: 55,
+                    image_name: "clash.exe".to_string(),
+                },
+                SuspendedProcessRecord {
+                    pid: 7002,
+                    creation_time_100ns: 66,
+                    image_name: "protonvpn.exe".to_string(),
+                },
+            ],
+            ..legacy
+        };
+        let live = vec![
+            LiveProcessInfo {
+                pid: 7001,
+                creation_time_100ns: 55,
+                name: "clash.exe".to_string(),
+                exe_path: None,
+            },
+            LiveProcessInfo {
+                pid: 7002,
+                creation_time_100ns: 999,
+                name: "Discord.exe".to_string(),
+                exe_path: None,
+            },
+        ];
+        let plan = plan_crash_recovery(&snap, &live);
+        assert_eq!(plan.vpn_services_to_restore.len(), 1);
+        assert_eq!(plan.vpn_services_to_restore[0].name, "RvControlSvc");
+        assert_eq!(plan.resume_vpn_pids, vec![7001]);
+        assert!(plan.skipped_recycled_pids.contains(&7002));
     }
 }

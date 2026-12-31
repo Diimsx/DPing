@@ -46,6 +46,11 @@ pub fn format_status_badges(status: &EngineStatusSnapshot) -> StatusBadges {
         "Semua setelan kembali normal".to_string()
     } else if status.active_game.is_some() {
         "Sesi aktif — snapshot pemulihan siaga".to_string()
+    } else if !status.vpn_disabled_names.is_empty() {
+        format!(
+            "{} VPN/tunnel dijeda — siap dinyalakan kembali",
+            status.vpn_disabled_names.len()
+        )
     } else {
         "Perlu pemeriksaan rollback — ada setelan sistem belum pulih".to_string()
     };
@@ -138,6 +143,7 @@ enum BgResult {
     ReleaseCheck(Result<Option<ReleaseInfo>, String>),
     ElevateResult(Result<(), String>),
     DnsBenchResult(Vec<(String, Option<f32>)>),
+    VpnAction(Result<String, String>),
 }
 
 pub(crate) struct DpingUiState {
@@ -404,8 +410,29 @@ impl DpingUiApp {
                     self.state.dns_benchmark = results;
                     self.state.toast = Some(("Benchmark DNS selesai.".to_string(), false));
                 }
+                BgResult::VpnAction(Ok(msg)) => {
+                    self.state.toast = Some((msg, false));
+                    self.trigger_poll();
+                }
+                BgResult::VpnAction(Err(err)) => {
+                    self.state.toast = Some((err, true));
+                    self.trigger_poll();
+                }
             }
         }
+    }
+
+    fn send_vpn_command(&self, req: IpcRequest) {
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let res = match send_pipe_request(DPING_PIPE_NAME, &req) {
+                Ok(IpcResponse::VpnActionResult(msg)) => Ok(msg),
+                Ok(IpcResponse::Error(msg)) => Err(msg),
+                Ok(_) => Err("Respons VPN/tunnel tidak valid.".to_string()),
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx.send(BgResult::VpnAction(res));
+        });
     }
 
     fn trigger_dns_benchmark(&mut self) {
@@ -499,8 +526,23 @@ impl eframe::App for DpingUiApp {
         egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| match self.tab {
                 UiTab::Dashboard => {
-                    if dashboard::render(ui, &mut self.state) {
-                        self.trigger_elevate_handoff();
+                    match dashboard::render(ui, &mut self.state) {
+                        dashboard::DashboardAction::None => {}
+                        dashboard::DashboardAction::Elevate => self.trigger_elevate_handoff(),
+                        dashboard::DashboardAction::DisableVpns => {
+                            self.state.toast = Some((
+                                "Mematikan layanan & menjeda proses VPN/tunnel...".to_string(),
+                                false,
+                            ));
+                            self.send_vpn_command(IpcRequest::DisableDetectedVpns);
+                        }
+                        dashboard::DashboardAction::RestoreVpns => {
+                            self.state.toast = Some((
+                                "Menyalakan kembali layanan & proses VPN/tunnel...".to_string(),
+                                false,
+                            ));
+                            self.send_vpn_command(IpcRequest::RestoreDisabledVpns);
+                        }
                     }
                 }
                 UiTab::Diagnostics => {
@@ -572,6 +614,7 @@ mod tests {
             wifi_scan_paused: false,
             status_headline: String::new(),
             recommended_actions: Vec::new(),
+            vpn_disabled_names: Vec::new(),
             latest_report: None,
         };
         let badges = format_status_badges(&snap);
@@ -595,6 +638,7 @@ mod tests {
             wifi_scan_paused: false,
             status_headline: String::new(),
             recommended_actions: Vec::new(),
+            vpn_disabled_names: Vec::new(),
             latest_report: None,
         };
         let active_badges = format_status_badges(&active);
@@ -606,7 +650,7 @@ mod tests {
 
         let idle_dirty = EngineStatusSnapshot {
             active_game: None,
-            ..active
+            ..active.clone()
         };
         let dirty_badges = format_status_badges(&idle_dirty);
         assert!(
@@ -615,6 +659,18 @@ mod tests {
                 .contains("Perlu pemeriksaan rollback"),
             "idle dirty state must still warn, got: {}",
             dirty_badges.rollback_badge
+        );
+
+        let vpn_paused = EngineStatusSnapshot {
+            active_game: None,
+            vpn_disabled_names: vec!["Service: RvControlSvc".to_string()],
+            ..active
+        };
+        let vpn_badges = format_status_badges(&vpn_paused);
+        assert!(
+            vpn_badges.rollback_badge.contains("1 VPN/tunnel dijeda"),
+            "expected calm VPN-paused badge, got: {}",
+            vpn_badges.rollback_badge
         );
     }
 

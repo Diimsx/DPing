@@ -19,7 +19,7 @@ use crate::snapshot::{
     SnapshotLoadStatus, SuspendedProcessRecord, SystemSnapshot,
 };
 use crate::storage::{append_rotating_jsonl, DataPaths};
-use crate::win::adapter::detect_vpn_processes;
+use crate::win::adapter::{detect_vpn_processes, is_vpn_process_name, is_vpn_service_candidate};
 use crate::win::{
     AdapterAuditor, EtwError, EtwTrafficSource, NetworkProber, PrivilegeManager, ProcessEnumerator,
     SystemMutator,
@@ -95,6 +95,8 @@ pub struct EngineStatusSnapshot {
     pub status_headline: String,
     #[serde(default)]
     pub recommended_actions: Vec<String>,
+    #[serde(default)]
+    pub vpn_disabled_names: Vec<String>,
     pub latest_report: Option<SessionReport>,
 }
 
@@ -215,6 +217,8 @@ where
     active_session: Option<ActiveSessionState>,
     latest_report: Option<SessionReport>,
     rollback_clean: bool,
+    vpn_services_disabled: Vec<crate::snapshot::ServiceBackup>,
+    vpn_suspended_disabled: Vec<SuspendedProcessRecord>,
     current_ping_ms: Option<f32>,
     current_jitter_ms: f32,
     current_loss_pct: f32,
@@ -265,6 +269,8 @@ where
             active_session: None,
             latest_report: None,
             rollback_clean: true,
+            vpn_services_disabled: Vec::new(),
+            vpn_suspended_disabled: Vec::new(),
             current_ping_ms: None,
             current_jitter_ms: 0.0,
             current_loss_pct: 0.0,
@@ -343,7 +349,283 @@ where
                         .map(|r| r.recommended_actions.clone())
                 })
                 .unwrap_or_default(),
+            vpn_disabled_names: self.collect_vpn_disabled_names(),
             latest_report: report,
+        }
+    }
+
+    fn collect_vpn_disabled_names(&self) -> Vec<String> {
+        let mut names = Vec::with_capacity(
+            self.vpn_services_disabled.len() + self.vpn_suspended_disabled.len(),
+        );
+        for svc in &self.vpn_services_disabled {
+            names.push(format!("Service: {}", svc.name));
+        }
+        for rec in &self.vpn_suspended_disabled {
+            names.push(exe_basename(&rec.image_name).to_string());
+        }
+        names
+    }
+
+    fn persist_vpn_snapshot(&mut self) -> Result<(), EngineError> {
+        if let Some(session) = &mut self.active_session {
+            session.snapshot.vpn_services = self.vpn_services_disabled.clone();
+            session.snapshot.suspended_vpn_processes = self.vpn_suspended_disabled.clone();
+            save_snapshot_atomic(&self.paths.snapshot_path, &session.snapshot)
+                .map_err(|e| EngineError::Snapshot(e.to_string()))?;
+            self.rollback_clean = false;
+            return Ok(());
+        }
+
+        if self.vpn_services_disabled.is_empty() && self.vpn_suspended_disabled.is_empty() {
+            clear_snapshot(&self.paths.snapshot_path)
+                .map_err(|e| EngineError::Snapshot(e.to_string()))?;
+            self.rollback_clean = true;
+            return Ok(());
+        }
+
+        let snap = SystemSnapshot {
+            session_active: false,
+            session_id: "manual-vpn".to_string(),
+            created_at_epoch_s: current_epoch_s(),
+            qos_policies_created: Vec::new(),
+            previous_nla_value: None,
+            services: Vec::new(),
+            suspended_processes: Vec::new(),
+            adapter_power_tweak: None,
+            dns_backup: None,
+            wifi_autoconf_backup: None,
+            vpn_services: self.vpn_services_disabled.clone(),
+            suspended_vpn_processes: self.vpn_suspended_disabled.clone(),
+        };
+        save_snapshot_atomic(&self.paths.snapshot_path, &snap)
+            .map_err(|e| EngineError::Snapshot(e.to_string()))?;
+        self.rollback_clean = false;
+        Ok(())
+    }
+
+    /// Stops detected VPN/tunnel Windows services and suspends non-service VPN/tunnel background
+    /// processes (protecting OS-critical, anti-cheat, safelist, and active game processes).
+    pub fn disable_detected_vpn_tunnels(&mut self) -> Result<String, String> {
+        if self.mode != EngineMode::FullAdmin {
+            return Err("Butuh izin Admin untuk mematikan layanan dan proses VPN/tunnel.".to_string());
+        }
+
+        let live_procs = self
+            .process_enum
+            .list_processes()
+            .map_err(|e| format!("gagal membaca daftar proses: {e}"))?;
+        let running_services = self
+            .mutator
+            .list_running_services()
+            .unwrap_or_default();
+
+        let proc_names_by_pid: HashMap<u32, &str> = live_procs
+            .iter()
+            .map(|p| (p.pid, exe_basename(&p.name)))
+            .collect();
+        let all_service_pids: std::collections::HashSet<u32> = running_services
+            .iter()
+            .filter(|s| s.pid != 0)
+            .map(|s| s.pid)
+            .collect();
+
+        let mut svc_names_to_stop = Vec::new();
+        for svc in &running_services {
+            if self
+                .vpn_services_disabled
+                .iter()
+                .any(|b| b.name.eq_ignore_ascii_case(&svc.name))
+            {
+                continue;
+            }
+            let pname = proc_names_by_pid.get(&svc.pid).copied();
+            if is_vpn_service_candidate(&svc.name, &svc.display_name, pname)
+                && !svc_names_to_stop
+                    .iter()
+                    .any(|n: &String| n.eq_ignore_ascii_case(&svc.name))
+            {
+                svc_names_to_stop.push(svc.name.clone());
+            }
+        }
+
+        let (stopped_svcs, failed_svcs) = self.mutator.stop_services_best_effort(&svc_names_to_stop);
+        let stopped_svc_count = stopped_svcs.len();
+        self.vpn_services_disabled.extend(stopped_svcs);
+        if stopped_svc_count > 0 {
+            self.persist_vpn_snapshot().map_err(|e| e.to_string())?;
+        }
+
+        let active_game = self.active_session.as_ref().map(|s| s.game.clone());
+        let mut suspended_count = 0usize;
+        let mut failed_procs = Vec::new();
+
+        for p in &live_procs {
+            if all_service_pids.contains(&p.pid) {
+                continue;
+            }
+            if !is_vpn_process_name(&p.name) {
+                continue;
+            }
+            if crate::win::process::is_protected_process(p.pid, &p.name) {
+                continue;
+            }
+            if resolve_protection_decision(&p.name, active_game.as_ref(), &self.config)
+                == ProcessActionPolicy::StrictProtected
+            {
+                continue;
+            }
+            if self
+                .vpn_suspended_disabled
+                .iter()
+                .any(|r| r.pid == p.pid && r.creation_time_100ns == p.creation_time_100ns)
+            {
+                continue;
+            }
+
+            let pending = SuspendedProcessRecord {
+                pid: p.pid,
+                creation_time_100ns: p.creation_time_100ns,
+                image_name: p.name.clone(),
+            };
+            self.vpn_suspended_disabled.push(pending);
+            if let Err(err) = self.persist_vpn_snapshot() {
+                self.vpn_suspended_disabled.pop();
+                return Err(err.to_string());
+            }
+
+            match self
+                .mutator
+                .suspend_process(p.pid, p.creation_time_100ns, &p.name)
+            {
+                Ok(rec) => {
+                    if let Some(slot) = self
+                        .vpn_suspended_disabled
+                        .iter_mut()
+                        .rfind(|r| r.pid == rec.pid && r.creation_time_100ns == rec.creation_time_100ns)
+                    {
+                        *slot = rec;
+                    }
+                    let _ = self.persist_vpn_snapshot();
+                    suspended_count += 1;
+                }
+                Err(_) => {
+                    self.vpn_suspended_disabled
+                        .retain(|r| !(r.pid == p.pid && r.creation_time_100ns == p.creation_time_100ns));
+                    let _ = self.persist_vpn_snapshot();
+                    failed_procs.push(exe_basename(&p.name).to_string());
+                }
+            }
+        }
+
+        if let Some(session) = &mut self.active_session {
+            if stopped_svc_count > 0 || suspended_count > 0 {
+                session.recommended_actions.retain(|r| {
+                    let low = r.to_ascii_lowercase();
+                    !(low.contains("proses vpn") || low.contains("tunnel berjalan"))
+                });
+                session.push_action_unique(format!(
+                    "Mematikan sementara {stopped_svc_count} layanan dan menjeda {suspended_count} proses VPN/tunnel."
+                ));
+            }
+        }
+
+        if stopped_svc_count == 0
+            && suspended_count == 0
+            && failed_svcs.is_empty()
+            && failed_procs.is_empty()
+        {
+            return Ok("Tidak ada layanan/proses VPN atau tunnel aktif baru yang perlu dimatikan.".to_string());
+        }
+
+        let mut summary = format!(
+            "Berhasil mematikan {stopped_svc_count} layanan dan menjeda {suspended_count} proses VPN/tunnel."
+        );
+        if !failed_svcs.is_empty() || !failed_procs.is_empty() {
+            let mut failed_all = failed_svcs;
+            failed_all.extend(failed_procs);
+            summary.push_str(&format!(" Gagal: {}.", failed_all.join(", ")));
+        }
+        Ok(summary)
+    }
+
+    /// Restores previously stopped VPN/tunnel Windows services and resumes suspended VPN processes
+    /// (verifying exact `PID + creation_time_100ns + image_name` to avoid recycled PIDs).
+    pub fn restore_disabled_vpn_tunnels(&mut self) -> Result<String, String> {
+        if self.mode != EngineMode::FullAdmin {
+            return Err("Butuh izin Admin untuk menyalakan kembali layanan VPN/tunnel.".to_string());
+        }
+        if self.vpn_services_disabled.is_empty() && self.vpn_suspended_disabled.is_empty() {
+            return Ok("Tidak ada layanan/proses VPN atau tunnel yang sedang dimatikan DPing.".to_string());
+        }
+
+        let live_procs = self
+            .process_enum
+            .list_processes()
+            .map_err(|e| format!("gagal membaca daftar proses: {e}"))?;
+
+        let mut svc_restored = 0usize;
+        let mut proc_resumed = 0usize;
+        let mut had_err = None;
+
+        if !self.vpn_services_disabled.is_empty() {
+            match self.mutator.restore_services(&self.vpn_services_disabled) {
+                Ok(()) => {
+                    svc_restored = self.vpn_services_disabled.len();
+                    self.vpn_services_disabled.clear();
+                }
+                Err(err) => {
+                    had_err = Some(err.to_string());
+                }
+            }
+        }
+
+        if !self.vpn_suspended_disabled.is_empty() {
+            let temp_snap = SystemSnapshot {
+                session_active: false,
+                session_id: "vpn-restore".to_string(),
+                created_at_epoch_s: 0,
+                qos_policies_created: Vec::new(),
+                previous_nla_value: None,
+                services: Vec::new(),
+                suspended_processes: Vec::new(),
+                adapter_power_tweak: None,
+                dns_backup: None,
+                wifi_autoconf_backup: None,
+                vpn_services: Vec::new(),
+                suspended_vpn_processes: self.vpn_suspended_disabled.clone(),
+            };
+            let plan = plan_crash_recovery(&temp_snap, &live_procs);
+            let mut remaining = Vec::new();
+            for rec in self.vpn_suspended_disabled.drain(..) {
+                if plan.resume_vpn_pids.contains(&rec.pid) {
+                    if self.mutator.resume_process(&rec).is_ok() {
+                        proc_resumed += 1;
+                    } else {
+                        had_err = Some(format!("gagal melanjutkan {}", exe_basename(&rec.image_name)));
+                        remaining.push(rec);
+                    }
+                }
+            }
+            self.vpn_suspended_disabled = remaining;
+        }
+
+        self.persist_vpn_snapshot().map_err(|e| e.to_string())?;
+        if let Some(session) = &mut self.active_session {
+            if svc_restored > 0 || proc_resumed > 0 {
+                session.push_action_unique(format!(
+                    "Menyalakan kembali {svc_restored} layanan dan melanjutkan {proc_resumed} proses VPN/tunnel."
+                ));
+            }
+        }
+
+        match had_err {
+            None => Ok(format!(
+                "Berhasil menyalakan kembali {svc_restored} layanan dan melanjutkan {proc_resumed} proses VPN/tunnel."
+            )),
+            Some(err) => Err(format!(
+                "Sebagian VPN/tunnel dipulihkan ({svc_restored} layanan, {proc_resumed} proses), tetapi ada kendala: {err}"
+            )),
         }
     }
 
@@ -408,8 +690,29 @@ where
                     }
                 }
 
+                for pid in &plan.resume_vpn_pids {
+                    if let Some(rec) = snap
+                        .suspended_vpn_processes
+                        .iter()
+                        .find(|r| r.pid == *pid)
+                    {
+                        if self.mutator.resume_process(rec).is_err() {
+                            all_ok = false;
+                        }
+                    }
+                }
+
                 if !plan.services_to_restore.is_empty()
                     && self.mutator.restore_services(&plan.services_to_restore).is_err()
+                {
+                    all_ok = false;
+                }
+
+                if !plan.vpn_services_to_restore.is_empty()
+                    && self
+                        .mutator
+                        .restore_services(&plan.vpn_services_to_restore)
+                        .is_err()
                 {
                     all_ok = false;
                 }
@@ -500,7 +803,8 @@ where
             let has_pending_suspended = self.active_session.as_ref().is_some_and(|s| {
                 self.mode == EngineMode::FullAdmin
                     && (!s.snapshot.suspended_processes.is_empty()
-                        || !s.suspended_pids.is_empty())
+                        || !s.suspended_pids.is_empty()
+                        || !self.vpn_suspended_disabled.is_empty())
             });
             let live_procs = match self.process_enum.list_processes() {
                 Ok(procs) => procs,
@@ -511,6 +815,14 @@ where
                 Err(_) => Vec::new(),
             };
             self.finish_active_session(&live_procs);
+            if self.mode == EngineMode::FullAdmin
+                && (!self.vpn_services_disabled.is_empty()
+                    || !self.vpn_suspended_disabled.is_empty())
+            {
+                if self.restore_disabled_vpn_tunnels().is_err() {
+                    self.rollback_clean = false;
+                }
+            }
             if !self.rollback_clean {
                 return Err(EngineError::Snapshot(
                     "gagal mengembalikan seluruh perubahan sistem; snapshot pemulihan dipertahankan"
@@ -518,6 +830,18 @@ where
                 ));
             }
             return Ok(());
+        }
+
+        if self.mode == EngineMode::FullAdmin
+            && (!self.vpn_services_disabled.is_empty() || !self.vpn_suspended_disabled.is_empty())
+        {
+            if self.restore_disabled_vpn_tunnels().is_err() {
+                self.rollback_clean = false;
+                return Err(EngineError::Snapshot(
+                    "gagal memulihkan VPN/tunnel yang sempat dimatikan; snapshot pemulihan dipertahankan"
+                        .to_string(),
+                ));
+            }
         }
 
         if self.mode == EngineMode::FullAdmin && self.paths.snapshot_path.exists() {
@@ -590,6 +914,8 @@ where
             adapter_power_tweak: None,
             dns_backup: None,
             wifi_autoconf_backup: None,
+            vpn_services: self.vpn_services_disabled.clone(),
+            suspended_vpn_processes: self.vpn_suspended_disabled.clone(),
         };
 
         if self.mode == EngineMode::FullAdmin {
@@ -1368,7 +1694,27 @@ where
             }
 
             if rollback_ok {
-                if clear_snapshot(&self.paths.snapshot_path).is_err() {
+                let keep_vpn = !self.vpn_services_disabled.is_empty()
+                    || !self.vpn_suspended_disabled.is_empty();
+                if keep_vpn {
+                    let idle_snap = SystemSnapshot {
+                        session_active: false,
+                        session_id: "manual-vpn".to_string(),
+                        created_at_epoch_s: current_epoch_s(),
+                        qos_policies_created: Vec::new(),
+                        previous_nla_value: None,
+                        services: Vec::new(),
+                        suspended_processes: Vec::new(),
+                        adapter_power_tweak: None,
+                        dns_backup: None,
+                        wifi_autoconf_backup: None,
+                        vpn_services: self.vpn_services_disabled.clone(),
+                        suspended_vpn_processes: self.vpn_suspended_disabled.clone(),
+                    };
+                    if save_snapshot_atomic(&self.paths.snapshot_path, &idle_snap).is_err() {
+                        rollback_ok = false;
+                    }
+                } else if clear_snapshot(&self.paths.snapshot_path).is_err() {
                     rollback_ok = false;
                 }
             }
@@ -1398,8 +1744,10 @@ where
             );
         }
 
+        let keep_vpn =
+            !self.vpn_services_disabled.is_empty() || !self.vpn_suspended_disabled.is_empty();
         self.latest_report = Some(report);
-        self.rollback_clean = rollback_ok;
+        self.rollback_clean = rollback_ok && !keep_vpn;
         self.tray = TrayIndicator::IdleGray;
         self.current_ping_ms = None;
         self.current_jitter_ms = 0.0;
@@ -2011,6 +2359,8 @@ mod tests {
             adapter_power_tweak: None,
             dns_backup: None,
             wifi_autoconf_backup: None,
+            vpn_services: Vec::new(),
+            suspended_vpn_processes: Vec::new(),
         };
         save_snapshot_atomic(&paths.snapshot_path, &snap).unwrap();
         *mock.processes.lock().unwrap() = vec![
@@ -2463,6 +2813,8 @@ mod tests {
             adapter_power_tweak: None,
             dns_backup: None,
             wifi_autoconf_backup: None,
+            vpn_services: Vec::new(),
+            suspended_vpn_processes: Vec::new(),
         };
         save_snapshot_atomic(&paths.snapshot_path, &snap).unwrap();
         *mock.processes.lock().unwrap() = vec![LiveProcessInfo {
@@ -3074,6 +3426,264 @@ mod tests {
         assert_eq!(mock.wifi_restores.lock().unwrap().len(), 1);
         assert!(engine.status_snapshot().rollback_clean);
         assert!(!engine.status_snapshot().wifi_scan_paused);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_engine_disable_and_restore_vpn_tunnels_while_idle_and_skips_safelist() {
+        #[derive(Clone, Default)]
+        struct VpnCtlMock {
+            procs: Arc<Mutex<Vec<LiveProcessInfo>>>,
+            running_services: Arc<Mutex<Vec<crate::win::RunningServiceInfo>>>,
+            stopped_services: Arc<Mutex<Vec<String>>>,
+            restored_services: Arc<Mutex<Vec<String>>>,
+            suspended: Arc<Mutex<Vec<u32>>>,
+            resumed: Arc<Mutex<Vec<u32>>>,
+        }
+
+        impl ProcessEnumerator for VpnCtlMock {
+            fn list_processes(&self) -> io::Result<Vec<LiveProcessInfo>> {
+                Ok(self.procs.lock().unwrap().clone())
+            }
+        }
+        impl NetworkProber for VpnCtlMock {
+            fn discover_tcp_endpoints(&self, _pid: u32) -> io::Result<Vec<RemoteEndpoint>> {
+                Ok(Vec::new())
+            }
+            fn best_interface_for(&self, _dest: IpAddr) -> io::Result<u32> {
+                Ok(10)
+            }
+            fn bounded_traceroute(
+                &self,
+                _dest: IpAddr,
+                _max_ttl: u8,
+            ) -> io::Result<Vec<(u8, Option<IpAddr>, Option<f32>)>> {
+                Ok(Vec::new())
+            }
+            fn ping_once(&self, _dest: IpAddr, _timeout_ms: u32) -> io::Result<Option<f32>> {
+                Ok(None)
+            }
+        }
+        impl AdapterAuditor for VpnCtlMock {
+            fn audit_active_adapter(&self, _if_index: u32) -> io::Result<AdapterAudit> {
+                Ok(default_adapter_audit())
+            }
+            fn benchmark_dns(&self, _candidates: &[IpAddr]) -> Vec<(IpAddr, Option<f32>)> {
+                Vec::new()
+            }
+        }
+        impl EtwTrafficSource for VpnCtlMock {
+            fn start(&mut self) -> Result<(), EtwError> {
+                Ok(())
+            }
+            fn snapshot_and_reset_rates(&mut self) -> Vec<ProcessBandwidth> {
+                Vec::new()
+            }
+            fn recent_udp_endpoints(&self, _pid: u32) -> Vec<RemoteEndpoint> {
+                Vec::new()
+            }
+        }
+        impl SystemMutator for VpnCtlMock {
+            fn apply_active_qos(
+                &self,
+                _game_exe: &str,
+                _throttle_exes: &[String],
+            ) -> Result<QosApplyBackup, WinMutateError> {
+                Ok(QosApplyBackup {
+                    policy_names: Vec::new(),
+                    previous_nla_value: None,
+                })
+            }
+            fn clear_active_qos(
+                &self,
+                _policy_names: &[String],
+                _previous_nla: Option<&str>,
+            ) -> Result<(), WinMutateError> {
+                Ok(())
+            }
+            fn pause_update_services(&self) -> Result<Vec<ServiceBackup>, WinMutateError> {
+                Ok(Vec::new())
+            }
+            fn restore_services(&self, backups: &[ServiceBackup]) -> Result<(), WinMutateError> {
+                let mut r = self.restored_services.lock().unwrap();
+                for b in backups {
+                    r.push(b.name.clone());
+                }
+                Ok(())
+            }
+            fn list_running_services(
+                &self,
+            ) -> Result<Vec<crate::win::RunningServiceInfo>, WinMutateError> {
+                Ok(self.running_services.lock().unwrap().clone())
+            }
+            fn stop_services_best_effort(
+                &self,
+                names: &[String],
+            ) -> (Vec<ServiceBackup>, Vec<String>) {
+                let mut ok = Vec::new();
+                let mut stopped = self.stopped_services.lock().unwrap();
+                for n in names {
+                    stopped.push(n.clone());
+                    ok.push(ServiceBackup {
+                        name: n.clone(),
+                        previous_state: "Running".to_string(),
+                        previous_start_type: None,
+                    });
+                }
+                (ok, Vec::new())
+            }
+            fn lower_process_priority(&self, _pid: u32) -> Result<(), WinMutateError> {
+                Ok(())
+            }
+            fn suspend_process(
+                &self,
+                pid: u32,
+                creation_time_100ns: u64,
+                name: &str,
+            ) -> Result<SuspendedProcessRecord, WinMutateError> {
+                self.suspended.lock().unwrap().push(pid);
+                Ok(SuspendedProcessRecord {
+                    pid,
+                    creation_time_100ns,
+                    image_name: name.to_string(),
+                })
+            }
+            fn resume_process(&self, rec: &SuspendedProcessRecord) -> Result<(), WinMutateError> {
+                self.resumed.lock().unwrap().push(rec.pid);
+                Ok(())
+            }
+            fn set_adapter_power_saving(
+                &self,
+                _if_luid: &str,
+                _disable: bool,
+            ) -> Result<Option<(String, String)>, WinMutateError> {
+                Ok(None)
+            }
+            fn set_adapter_dns(
+                &self,
+                if_luid: &str,
+                _dns_servers: &[IpAddr],
+            ) -> Result<DnsBackup, WinMutateError> {
+                Ok(DnsBackup {
+                    interface_luid: if_luid.to_string(),
+                    previous_ipv4_dns: Vec::new(),
+                })
+            }
+            fn restore_adapter_dns(&self, _backup: &DnsBackup) -> Result<(), WinMutateError> {
+                Ok(())
+            }
+        }
+        impl PrivilegeManager for VpnCtlMock {
+            fn is_elevated(&self) -> bool {
+                true
+            }
+            fn install_autostart_task(&self, _exe_path: &Path) -> Result<(), WinMutateError> {
+                Ok(())
+            }
+            fn remove_autostart_task(&self) -> Result<(), WinMutateError> {
+                Ok(())
+            }
+            fn is_autostart_installed(&self) -> bool {
+                false
+            }
+            fn dpapi_encrypt(&self, plain: &str) -> Result<String, WinMutateError> {
+                Ok(plain.to_string())
+            }
+            fn dpapi_decrypt(&self, b64: &str) -> Result<String, WinMutateError> {
+                Ok(b64.to_string())
+            }
+        }
+
+        let root = make_temp_root("vpn_ctl");
+        let paths = resolve_data_paths(&root);
+        let mock = VpnCtlMock {
+            procs: Arc::new(Mutex::new(vec![
+                LiveProcessInfo {
+                    pid: 2836,
+                    creation_time_100ns: 10,
+                    name: "netbird.exe".to_string(),
+                    exe_path: None,
+                },
+                LiveProcessInfo {
+                    pid: 5772,
+                    creation_time_100ns: 20,
+                    name: "RvControlSvc.exe".to_string(),
+                    exe_path: None,
+                },
+                LiveProcessInfo {
+                    pid: 8100,
+                    creation_time_100ns: 30,
+                    name: "clash.exe".to_string(),
+                    exe_path: None,
+                },
+                LiveProcessInfo {
+                    pid: 9001,
+                    creation_time_100ns: 40,
+                    name: "Discord.exe".to_string(),
+                    exe_path: None,
+                },
+                LiveProcessInfo {
+                    pid: 9002,
+                    creation_time_100ns: 50,
+                    name: "vgc.exe".to_string(),
+                    exe_path: None,
+                },
+            ])),
+            running_services: Arc::new(Mutex::new(vec![
+                crate::win::RunningServiceInfo {
+                    name: "Netbird".to_string(),
+                    display_name: "Netbird".to_string(),
+                    pid: 2836,
+                },
+                crate::win::RunningServiceInfo {
+                    name: "RvControlSvc".to_string(),
+                    display_name: "Radmin VPN Control Service".to_string(),
+                    pid: 5772,
+                },
+                crate::win::RunningServiceInfo {
+                    name: "vgc".to_string(),
+                    display_name: "Vanguard".to_string(),
+                    pid: 9002,
+                },
+            ])),
+            ..Default::default()
+        };
+
+        let mut engine = DpingEngine::new(
+            AppConfig::default(),
+            paths.clone(),
+            mock.clone(),
+            mock.clone(),
+            mock.clone(),
+            mock.clone(),
+            mock.clone(),
+            mock.clone(),
+        );
+        engine.startup_recover().unwrap();
+        let msg = engine.disable_detected_vpn_tunnels().expect("disable should succeed");
+        assert!(msg.contains("2 layanan"));
+        assert_eq!(
+            *mock.stopped_services.lock().unwrap(),
+            vec!["Netbird".to_string(), "RvControlSvc".to_string()]
+        );
+        // Only non-service VPN process clash.exe (8100) suspended — NOT service PIDs or Discord/vgc!
+        assert_eq!(*mock.suspended.lock().unwrap(), vec![8100]);
+        assert!(paths.snapshot_path.exists());
+        assert_eq!(engine.status_snapshot().vpn_disabled_names.len(), 3);
+
+        let restore_msg = engine
+            .restore_disabled_vpn_tunnels()
+            .expect("restore should succeed");
+        assert!(restore_msg.contains("2 layanan"));
+        assert_eq!(
+            *mock.restored_services.lock().unwrap(),
+            vec!["Netbird".to_string(), "RvControlSvc".to_string()]
+        );
+        assert_eq!(*mock.resumed.lock().unwrap(), vec![8100]);
+        assert!(engine.status_snapshot().vpn_disabled_names.is_empty());
+        assert!(engine.status_snapshot().rollback_clean);
+        assert!(!paths.snapshot_path.exists());
 
         let _ = fs::remove_dir_all(&root);
     }

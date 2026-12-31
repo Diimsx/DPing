@@ -3,8 +3,8 @@ use std::net::IpAddr;
 use std::time::Duration;
 
 use windows::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_SERVICE_DOES_NOT_EXIST, RPC_E_CHANGED_MODE,
-    WIN32_ERROR,
+    ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SERVICE_DOES_NOT_EXIST,
+    RPC_E_CHANGED_MODE, WIN32_ERROR,
 };
 use windows::Win32::NetworkManagement::IpHelper::{
     ConvertInterfaceLuidToGuid, ConvertInterfaceNameToLuidW, DNS_INTERFACE_SETTINGS,
@@ -27,12 +27,14 @@ use windows::Win32::System::Registry::{
     RegSetValueExW,
 };
 use windows::Win32::System::Services::{
-    CloseServiceHandle, ControlService, OpenSCManagerW, OpenServiceW, QueryServiceStatusEx,
-    SC_HANDLE, SC_MANAGER_CONNECT, SC_STATUS_PROCESS_INFO, SERVICE_CONTINUE_PENDING,
-    SERVICE_CONTROL_CONTINUE, SERVICE_CONTROL_PAUSE, SERVICE_CONTROL_STOP, SERVICE_PAUSE_CONTINUE,
-    SERVICE_PAUSE_PENDING, SERVICE_PAUSED, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START,
-    SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_PROCESS, SERVICE_STOP,
-    SERVICE_STOP_PENDING, SERVICE_STOPPED, StartServiceW,
+    CloseServiceHandle, ControlService, ENUM_SERVICE_STATUS_PROCESSW, EnumServicesStatusExW,
+    OpenSCManagerW, OpenServiceW, QueryServiceStatusEx, SC_ENUM_PROCESS_INFO, SC_HANDLE,
+    SC_MANAGER_CONNECT, SC_MANAGER_ENUMERATE_SERVICE, SC_STATUS_PROCESS_INFO, SERVICE_ACTIVE,
+    SERVICE_CONTINUE_PENDING, SERVICE_CONTROL_CONTINUE, SERVICE_CONTROL_PAUSE,
+    SERVICE_CONTROL_STOP, SERVICE_PAUSE_CONTINUE, SERVICE_PAUSE_PENDING, SERVICE_PAUSED,
+    SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START, SERVICE_START_PENDING, SERVICE_STATUS,
+    SERVICE_STATUS_PROCESS, SERVICE_STOP, SERVICE_STOP_PENDING, SERVICE_STOPPED, SERVICE_WIN32,
+    StartServiceW,
 };
 use windows::Win32::System::Variant::{VARIANT, VT_BSTR, VT_I4, VariantClear};
 use windows::Win32::System::Wmi::{
@@ -44,8 +46,8 @@ use windows::core::{BSTR, GUID, PCWSTR, PWSTR};
 use super::adapter::find_adapter_class_subkey;
 use super::process::{lower_process_priority_impl, resume_process_impl, suspend_process_impl};
 use super::{
-    DnsBackup, QosApplyBackup, ServiceBackup, SuspendedProcessRecord, SystemMutator,
-    WifiAutoconfBackup, WinMutateError, exe_basename, read_wide_ptr, to_wide_null,
+    DnsBackup, QosApplyBackup, RunningServiceInfo, ServiceBackup, SuspendedProcessRecord,
+    SystemMutator, WifiAutoconfBackup, WinMutateError, exe_basename, read_wide_ptr, to_wide_null,
 };
 
 const QOS_REG_KEY: &str = r"SYSTEM\CurrentControlSet\Services\Tcpip\QoS";
@@ -961,12 +963,146 @@ impl SystemMutator for WinSystemMutator {
     }
 
     fn restore_services(&self, backups: &[ServiceBackup]) -> Result<(), WinMutateError> {
+        if backups.is_empty() {
+            return Ok(());
+        }
         let scm = unsafe { OpenSCManagerW(None, None, SC_MANAGER_CONNECT) }
             .map_err(|e| map_win32_code((e.code().0 as u32) & 0xFFFF, "OpenSCManagerW"))?;
         let mut ops = WinScmOps {
             scm: OwnedScHandle(scm),
         };
         restore_services_with_ops(backups, &mut ops, Duration::from_millis(150))
+    }
+
+    fn list_running_services(&self) -> Result<Vec<RunningServiceInfo>, WinMutateError> {
+        // SAFETY: Connects to local SCM read-only to enumerate active Win32 services.
+        let scm = unsafe {
+            OpenSCManagerW(None, None, SC_MANAGER_CONNECT | SC_MANAGER_ENUMERATE_SERVICE)
+        }
+        .map_err(|e| map_win32_code((e.code().0 as u32) & 0xFFFF, "OpenSCManagerW(ENUM)"))?;
+        let scm_guard = OwnedScHandle(scm);
+
+        let mut bytes_needed = 0u32;
+        let mut services_returned = 0u32;
+        let mut resume_handle = 0u32;
+        let _ = unsafe {
+            EnumServicesStatusExW(
+                scm_guard.0,
+                SC_ENUM_PROCESS_INFO,
+                SERVICE_WIN32,
+                SERVICE_ACTIVE,
+                None,
+                &mut bytes_needed,
+                &mut services_returned,
+                Some(&mut resume_handle),
+                PCWSTR::null(),
+            )
+        };
+        if bytes_needed == 0 {
+            return Ok(Vec::new());
+        }
+
+        let mut buf: Vec<u64> = Vec::new();
+        let mut enumerated = false;
+        for _ in 0..4 {
+            let words = (bytes_needed as usize).div_ceil(size_of::<u64>()).max(1);
+            buf.resize(words, 0);
+            let byte_len = buf.len() * size_of::<u64>();
+            let byte_slice =
+                unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<u8>(), byte_len) };
+            resume_handle = 0;
+            services_returned = 0;
+            match unsafe {
+                EnumServicesStatusExW(
+                    scm_guard.0,
+                    SC_ENUM_PROCESS_INFO,
+                    SERVICE_WIN32,
+                    SERVICE_ACTIVE,
+                    Some(byte_slice),
+                    &mut bytes_needed,
+                    &mut services_returned,
+                    Some(&mut resume_handle),
+                    PCWSTR::null(),
+                )
+            } {
+                Ok(()) => {
+                    enumerated = true;
+                    break;
+                }
+                Err(err) => {
+                    let code = (err.code().0 as u32) & 0xFFFF;
+                    if code == ERROR_MORE_DATA.0 {
+                        bytes_needed = (byte_len.min(u32::MAX as usize) as u32)
+                            .saturating_add(bytes_needed)
+                            .saturating_add(4096);
+                        continue;
+                    }
+                    return Err(map_win32_code(code, "EnumServicesStatusExW"));
+                }
+            }
+        }
+        if !enumerated {
+            return Err(map_win32_code(ERROR_MORE_DATA.0, "EnumServicesStatusExW"));
+        }
+
+        let count = services_returned as usize;
+        let entries_ptr = buf.as_ptr().cast::<ENUM_SERVICE_STATUS_PROCESSW>();
+        let mut out = Vec::with_capacity(count);
+        for idx in 0..count {
+            // SAFETY: `buf` is 8-byte aligned and holds `count` entries populated by SCM.
+            let entry = unsafe { &*entries_ptr.add(idx) };
+            let name = unsafe { read_wide_ptr(entry.lpServiceName.0, 260) };
+            let display_name = unsafe { read_wide_ptr(entry.lpDisplayName.0, 260) };
+            out.push(RunningServiceInfo {
+                name,
+                display_name,
+                pid: entry.ServiceStatusProcess.dwProcessId,
+            });
+        }
+        Ok(out)
+    }
+
+    fn stop_services_best_effort(&self, names: &[String]) -> (Vec<ServiceBackup>, Vec<String>) {
+        let mut stopped = Vec::new();
+        let mut failed = Vec::new();
+        if names.is_empty() {
+            return (stopped, failed);
+        }
+        let Ok(scm) = (unsafe { OpenSCManagerW(None, None, SC_MANAGER_CONNECT) }) else {
+            return (stopped, names.to_vec());
+        };
+        let scm_guard = OwnedScHandle(scm);
+
+        for name in names {
+            let w_name = to_wide_null(name);
+            let svc = match unsafe {
+                OpenServiceW(
+                    scm_guard.0,
+                    PCWSTR(w_name.as_ptr()),
+                    SERVICE_STOP | SERVICE_QUERY_STATUS,
+                )
+            } {
+                Ok(h) => OwnedScHandle(h),
+                Err(_) => {
+                    failed.push(name.clone());
+                    continue;
+                }
+            };
+            let mut ctrl = SERVICE_STATUS::default();
+            match unsafe { ControlService(svc.0, SERVICE_CONTROL_STOP, &mut ctrl) } {
+                Ok(()) => {
+                    stopped.push(ServiceBackup {
+                        name: name.clone(),
+                        previous_state: "Running".to_string(),
+                        previous_start_type: None,
+                    });
+                }
+                Err(_) => {
+                    failed.push(name.clone());
+                }
+            }
+        }
+        (stopped, failed)
     }
 
     fn lower_process_priority(&self, pid: u32) -> Result<(), WinMutateError> {

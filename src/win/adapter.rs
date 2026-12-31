@@ -262,13 +262,68 @@ pub fn classify_vpn_or_tunnel_adapter(cand: &AdapterVpnCandidate<'_>) -> Option<
     }
 }
 
+/// Returns `true` when `name` matches any generic VPN, tunnel, or proxy-relay executable name.
+pub fn is_vpn_process_name(name: &str) -> bool {
+    let lower = exe_basename(name).to_ascii_lowercase();
+    VPN_PROCESS_KEYWORDS.iter().any(|kw| lower.contains(kw))
+}
+
+const PROTECTED_SERVICE_NAMES: &[&str] = &[
+    "vgc",
+    "vgk",
+    "dnscache",
+    "dhcp",
+    "nlasvc",
+    "netprofm",
+    "wlansvc",
+    "wwansvc",
+    "bfe",
+    "mpssvc",
+    "windefend",
+    "securityhealthservice",
+    "rpcss",
+    "dcomlaunch",
+    "eventlog",
+    "winmgmt",
+    "wuauserv",
+    "dosvc",
+    "usosvc",
+    "bits",
+];
+
+/// Returns `true` when a running Windows service appears to belong to ANY VPN/tunnel software
+/// (excluding OS-critical, networking core, and anti-cheat services).
+pub fn is_vpn_service_candidate(
+    service_name: &str,
+    display_name: &str,
+    process_name: Option<&str>,
+) -> bool {
+    let svc_lower = service_name.trim().to_ascii_lowercase();
+    if svc_lower.is_empty() || PROTECTED_SERVICE_NAMES.contains(&svc_lower.as_str()) {
+        return false;
+    }
+
+    let combined = format!("{service_name} {display_name}").to_ascii_lowercase();
+    if matches_any_keyword(&combined, BUILTIN_TRANSITION_KEYWORDS) {
+        return false;
+    }
+
+    let by_service = matches_any_keyword(&combined, VPN_ADAPTER_PHRASES)
+        || VPN_PROCESS_KEYWORDS.iter().any(|kw| combined.contains(kw))
+        || VPN_TOKEN_WORDS
+            .iter()
+            .any(|tok| contains_token_word(&combined, tok));
+    let by_proc = process_name.is_some_and(is_vpn_process_name);
+
+    by_service || by_proc
+}
+
 /// Detects running VPN, tunnel, or proxy-relay background processes passively (zero `OpenProcess`).
 pub fn detect_vpn_processes(procs: &[LiveProcessInfo]) -> Vec<String> {
     let mut found = Vec::new();
     for p in procs {
         let base = exe_basename(&p.name);
-        let lower = base.to_ascii_lowercase();
-        if VPN_PROCESS_KEYWORDS.iter().any(|kw| lower.contains(kw)) {
+        if is_vpn_process_name(base) {
             let entry = format!("{base} (proses VPN/tunnel berjalan di latar belakang)");
             if !found.iter().any(|e: &String| e.eq_ignore_ascii_case(&entry)) {
                 found.push(entry);
@@ -1124,5 +1179,27 @@ mod tests {
         assert!(found.iter().any(|s| s.contains("OpenVPNService.exe")));
         assert!(!found.iter().any(|s| s.contains("fortune.exe")));
         assert!(!found.iter().any(|s| s.contains("Discord.exe")));
+    }
+
+    #[test]
+    fn test_is_vpn_service_candidate_matches_display_name_and_skips_protected() {
+        assert!(is_vpn_service_candidate(
+            "RvControlSvc",
+            "Radmin VPN Control Service",
+            Some("RvControlSvc.exe"),
+        ));
+        assert!(is_vpn_service_candidate("Netbird", "Netbird", Some("netbird.exe")));
+        assert!(is_vpn_service_candidate(
+            "CustomRelaySvc",
+            "Game Relay Helper",
+            Some("sing-box.exe"),
+        ));
+        assert!(!is_vpn_service_candidate("vgc", "Vanguard", Some("vgc.exe")));
+        assert!(!is_vpn_service_candidate("Dnscache", "DNS Client", Some("svchost.exe")));
+        assert!(!is_vpn_service_candidate(
+            "WinDefend",
+            "Microsoft Defender Antivirus Service",
+            Some("MsMpEng.exe"),
+        ));
     }
 }

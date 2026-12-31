@@ -61,6 +61,8 @@ pub enum IpcRequest {
     SubmitAdminTicket,
     RequestAiConsult { prompt_note: Option<String> },
     ToggleAutostart(bool),
+    DisableDetectedVpns,
+    RestoreDisabledVpns,
     ShutdownDaemon,
 }
 
@@ -72,6 +74,7 @@ pub enum IpcResponse {
     AiReply(String),
     TicketSubmitted,
     AutostartUpdated(bool),
+    VpnActionResult(String),
     Error(String),
     Ack,
 }
@@ -862,6 +865,7 @@ mod tests {
             wifi_scan_paused: false,
             status_headline: "DPing — Game aktif & koneksi stabil".to_string(),
             recommended_actions: Vec::new(),
+            vpn_disabled_names: Vec::new(),
             latest_report: None,
         }
     }
