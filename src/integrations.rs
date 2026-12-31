@@ -605,6 +605,102 @@ pub fn consult_ai_readonly_with_pii(
         })
 }
 
+/// A single message in the DPing AI chatbot conversation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatTurn {
+    pub role: String,
+    pub content: String,
+}
+
+fn normalize_proxy_endpoint(base_url: &str, suffix: &str) -> Result<String, IntegrationError> {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err(IntegrationError::InvalidUrl(
+            "server proxy DPing belum dikonfigurasi".to_string(),
+        ));
+    }
+    let full = format!("{trimmed}{suffix}");
+    let _ = parse_url(&full)?;
+    Ok(full)
+}
+
+/// Sends a PII-scrubbed multi-turn chat request to the developer's Cloudflare Worker proxy
+/// so end users never need to supply or store an API key.
+pub fn consult_proxy_chat(
+    base_url: &str,
+    bundle: Option<&SanitizedBundle>,
+    history: &[ChatTurn],
+    user_message: &str,
+    pii: &PiiContext,
+) -> Result<String, IntegrationError> {
+    let url = normalize_proxy_endpoint(base_url, "/chat")?;
+    let safe_msg = scrub_text(user_message.trim(), pii);
+    if safe_msg.is_empty() {
+        return Err(IntegrationError::ParseError(
+            "pesan chat tidak boleh kosong".to_string(),
+        ));
+    }
+
+    let mut messages: Vec<Value> = history
+        .iter()
+        .rev()
+        .take(10)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .map(|t| {
+            let role = if t.role == "assistant" {
+                "assistant"
+            } else {
+                "user"
+            };
+            json!({
+                "role": role,
+                "content": scrub_text(&t.content, pii)
+            })
+        })
+        .collect();
+    messages.push(json!({ "role": "user", "content": safe_msg }));
+
+    let context = bundle.map(format_copyable_ai_prompt);
+    let payload = json!({
+        "context": context,
+        "messages": messages,
+    });
+    let body_bytes = serde_json::to_vec(&payload)
+        .map_err(|e| IntegrationError::ParseError(format!("gagal encode chat JSON: {e}")))?;
+
+    let ua = format!("DPing/{}", env!("CARGO_PKG_VERSION"));
+    let headers = [
+        ("Content-Type", "application/json"),
+        ("Accept", "application/json"),
+    ];
+    let (status, resp_bytes) =
+        winhttp_request("POST", &url, &ua, &headers, Some(&body_bytes), None, true)?;
+    check_http_status(status, &resp_bytes, None)?;
+
+    let value: Value = serde_json::from_slice(&resp_bytes)
+        .map_err(|e| IntegrationError::ParseError(format!("gagal membaca balasan AI: {e}")))?;
+    value
+        .get("reply")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            IntegrationError::ParseError("respons proxy AI tidak memuat teks jawaban".to_string())
+        })
+}
+
+/// Submits a sanitized unknown-issue ticket to the developer's Cloudflare Worker proxy (`/report`),
+/// avoiding any embedded webhook URL inside the desktop binary.
+pub fn submit_proxy_report(
+    base_url: &str,
+    ticket: &UnknownIssueTicket,
+) -> Result<(), IntegrationError> {
+    let url = normalize_proxy_endpoint(base_url, "/report")?;
+    submit_admin_ticket(&url, ticket)
+}
+
 /// Submits an opt-in sanitized unknown-issue ticket to the admin proxy endpoint.
 pub fn submit_admin_ticket(
     endpoint_url: &str,
@@ -1167,6 +1263,52 @@ mod tests {
         )
         .expect("consult should succeed");
         assert_eq!(reply, "Aman.");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn test_proxy_chat_and_report_against_local_mock() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock proxy");
+        let addr = listener.local_addr().unwrap();
+
+        let server = thread::spawn(move || {
+            // 1. /chat
+            let (mut s1, _) = listener.accept().expect("accept chat");
+            let (h1, b1) = read_http_request(&mut s1);
+            assert!(h1.starts_with("POST /chat "), "unexpected chat request line: {h1}");
+            assert!(!b1.contains("203.0.113.99"), "leaked IPv4 in chat: {b1}");
+            write_http_response(&mut s1, "200 OK", r#"{"reply":"Cek sinyal Wi-Fi Anda."}"#);
+
+            // 2. /report
+            let (mut s2, _) = listener.accept().expect("accept report");
+            let (h2, b2) = read_http_request(&mut s2);
+            assert!(h2.starts_with("POST /report "), "unexpected report line: {h2}");
+            assert!(b2.contains("sig_test"), "missing signature in report: {b2}");
+            write_http_response(&mut s2, "200 OK", r#"{"ok":true}"#);
+        });
+
+        let base = format!("http://{addr}/");
+        let reply = consult_proxy_chat(
+            &base,
+            None,
+            &[ChatTurn {
+                role: "assistant".to_string(),
+                content: "Halo!".to_string(),
+            }],
+            "Kenapa ping ke 203.0.113.99 spike?",
+            &PiiContext::default(),
+        )
+        .expect("proxy chat should succeed");
+        assert_eq!(reply, "Cek sinyal Wi-Fi Anda.");
+
+        let ticket = UnknownIssueTicket {
+            issue_signature: "sig_test".to_string(),
+            app_version: "0.2.5".to_string(),
+            created_at_epoch_s: 1,
+            ai_summary: None,
+            bundle: SanitizedBundle::default(),
+        };
+        submit_proxy_report(&base, &ticket).expect("proxy report should succeed");
         server.join().unwrap();
     }
 }

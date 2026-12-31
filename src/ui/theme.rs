@@ -57,6 +57,7 @@ pub enum IconKind {
     Code,
     Search,
     Power,
+    Message,
 }
 
 /// Applies DPing's Discord Settings-inspired dark theme to `egui::Context`.
@@ -282,6 +283,21 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, kind: IconKind, color: Co
         IconKind::Power => {
             painter.circle_stroke(c, s * 0.68, st);
             painter.line_segment([Pos2::new(c.x, c.y - s * 0.9), Pos2::new(c.x, c.y - s * 0.1)], st);
+        }
+        IconKind::Message => {
+            let bubble = Rect::from_min_max(
+                Pos2::new(c.x - s * 0.85, c.y - s * 0.7),
+                Pos2::new(c.x + s * 0.85, c.y + s * 0.42),
+            );
+            painter.rect_stroke(bubble, 3.0, st, egui::StrokeKind::Middle);
+            painter.line_segment(
+                [Pos2::new(c.x - s * 0.35, c.y + s * 0.42), Pos2::new(c.x - s * 0.55, c.y + s * 0.85)],
+                st,
+            );
+            painter.line_segment(
+                [Pos2::new(c.x - s * 0.55, c.y + s * 0.85), Pos2::new(c.x + s * 0.05, c.y + s * 0.42)],
+                st,
+            );
         }
     }
 }

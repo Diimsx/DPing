@@ -7,3 +7,6 @@
 *.log
 *.corrupt
 /data/
+worker/.dev.vars
+worker/.wrangler/
+worker/node_modules/

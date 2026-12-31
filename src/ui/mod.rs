@@ -1,3 +1,4 @@
+pub mod assistant;
 pub mod checks;
 pub mod dashboard;
 pub mod games;
@@ -19,12 +20,13 @@ use windows::core::PCWSTR;
 
 use crate::config::AppConfig;
 use crate::engine::{EngineMode, EngineStatusSnapshot};
-use crate::integrations::{ReleaseInfo, check_latest_release};
+use crate::integrations::{ChatTurn, ReleaseInfo, check_latest_release};
 use crate::ipc::{DPING_PIPE_NAME, IpcRequest, IpcResponse, send_pipe_request};
 use crate::storage::DataPaths;
 use crate::tray::{is_daemon_running, load_or_default_config, save_config_atomic, tray_tooltip};
 use crate::win::adapter::{
-    DEFAULT_DNS_CANDIDATES, WarpState, detect_warp_status, measure_burst_p50,
+    DEFAULT_DNS_CANDIDATES, WarpState, detect_default_gateway_ipv4, detect_warp_status,
+    measure_burst_p50,
 };
 use crate::win::{AdapterAuditor, WinAdapterAuditor, to_wide_null};
 
@@ -165,6 +167,7 @@ pub(crate) enum SettingsPage {
     Home,
     Checks,
     Vpn,
+    Assistant,
     RegisteredGames,
     Safelist,
     System,
@@ -177,6 +180,7 @@ impl SettingsPage {
             Self::Home => "Beranda",
             Self::Checks => "Cek Koneksi",
             Self::Vpn => "VPN & Tunnel",
+            Self::Assistant => "Asisten AI",
             Self::RegisteredGames => "Game Terdaftar",
             Self::Safelist => "Safelist & Jeda",
             Self::System => "Perilaku Otomatis",
@@ -208,6 +212,7 @@ enum BgResult {
     WarpStatus(WarpState),
     VpnAction(Result<String, String>),
     DnsAction(Result<String, String>),
+    ChatReply(Result<String, String>),
 }
 
 pub(crate) struct DpingUiState {
@@ -223,6 +228,9 @@ pub(crate) struct DpingUiState {
     pub ai_note_input: String,
     pub ai_reply: Option<String>,
     pub ai_loading: bool,
+    pub chat_history: Vec<ChatTurn>,
+    pub chat_input: String,
+    pub chat_loading: bool,
     pub game_search: String,
     pub new_game_name: String,
     pub new_game_exe: String,
@@ -282,6 +290,9 @@ impl DpingUiApp {
                 ai_note_input: String::new(),
                 ai_reply: None,
                 ai_loading: false,
+                chat_history: Vec::new(),
+                chat_input: String::new(),
+                chat_loading: false,
                 game_search: String::new(),
                 new_game_name: String::new(),
                 new_game_exe: String::new(),
@@ -546,7 +557,78 @@ impl DpingUiApp {
                     self.state.toast = Some((err, true));
                     self.trigger_poll();
                 }
+                BgResult::ChatReply(Ok(reply)) => {
+                    self.state.chat_loading = false;
+                    self.state.chat_history.push(ChatTurn {
+                        role: "assistant".to_string(),
+                        content: reply,
+                    });
+                }
+                BgResult::ChatReply(Err(err)) => {
+                    self.state.chat_loading = false;
+                    self.state.chat_history.push(ChatTurn {
+                        role: "assistant".to_string(),
+                        content: format!("Maaf, belum bisa menjawab: {err}"),
+                    });
+                }
             }
+        }
+    }
+
+    fn send_chat_message(&mut self, text: String) {
+        if self.state.chat_loading {
+            return;
+        }
+        let prior = self.state.chat_history.clone();
+        self.state.chat_history.push(ChatTurn {
+            role: "user".to_string(),
+            content: text.clone(),
+        });
+        self.state.chat_loading = true;
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let res = match send_pipe_request(
+                DPING_PIPE_NAME,
+                &IpcRequest::SendChatMessage {
+                    history: prior,
+                    message: text,
+                },
+            ) {
+                Ok(IpcResponse::ChatReply(reply)) => Ok(reply),
+                Ok(IpcResponse::Error(msg)) => Err(msg),
+                Ok(_) => Err("Respons chatbot AI tidak valid.".to_string()),
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx.send(BgResult::ChatReply(res));
+        });
+    }
+
+    fn open_router_page(&mut self) {
+        let Some(gw) = detect_default_gateway_ipv4() else {
+            self.state.toast = Some((
+                "Alamat router lokal tidak terdeteksi otomatis.".to_string(),
+                true,
+            ));
+            return;
+        };
+        let url = format!("http://{gw}/");
+        let verb = to_wide_null("open");
+        let target = to_wide_null(&url);
+        // SAFETY: `gw` is validated as a private IPv4 address; opens user's default browser.
+        let res = unsafe {
+            ShellExecuteW(
+                None,
+                PCWSTR(verb.as_ptr()),
+                PCWSTR(target.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if (res.0 as isize) > 32 {
+            self.state.toast = Some((format!("Membuka halaman router {url}..."), false));
+        } else {
+            self.state.toast = Some(("Gagal membuka browser ke halaman router.".to_string(), true));
         }
     }
 
@@ -666,6 +748,7 @@ impl DpingUiApp {
             checks::ChecksAction::MeasureBufferbloatIdle => self.trigger_bufferbloat(false),
             checks::ChecksAction::MeasureBufferbloatLoaded => self.trigger_bufferbloat(true),
             checks::ChecksAction::CheckWarp => self.trigger_warp_check(),
+            checks::ChecksAction::OpenRouterPage => self.open_router_page(),
             checks::ChecksAction::DisableVpns => {
                 self.state.toast = Some((
                     "Mematikan layanan & menjeda proses VPN/tunnel...".to_string(),
@@ -755,9 +838,10 @@ impl DpingUiApp {
         egui::ScrollArea::vertical().show(ui, |ui| {
             // Section 1: Koneksi
             let show_home = sidebar_matches(&q, "Beranda", "ping status grafik latency home");
-            let show_checks = sidebar_matches(&q, "Cek Koneksi", "dns bufferbloat warp test");
+            let show_checks = sidebar_matches(&q, "Cek Koneksi", "dns bufferbloat warp test router");
             let show_vpn = sidebar_matches(&q, "VPN & Tunnel", "radmin netbird hamachi zerotier warp");
-            if show_home || show_checks || show_vpn {
+            let show_ai = sidebar_matches(&q, "Asisten AI", "chat bot bantuan ai gratis");
+            if show_home || show_checks || show_vpn || show_ai {
                 theme::sidebar_section(ui, "Koneksi");
                 if show_home
                     && theme::sidebar_item(
@@ -791,6 +875,17 @@ impl DpingUiApp {
                     .clicked()
                 {
                     self.page = SettingsPage::Vpn;
+                }
+                if show_ai
+                    && theme::sidebar_item(
+                        ui,
+                        theme::IconKind::Message,
+                        "Asisten AI",
+                        self.page == SettingsPage::Assistant,
+                    )
+                    .clicked()
+                {
+                    self.page = SettingsPage::Assistant;
                 }
             }
 
@@ -1033,6 +1128,11 @@ impl DpingUiApp {
                 let act = checks::render_vpn_page(ui, &self.state);
                 self.handle_checks_action(act);
             }
+            SettingsPage::Assistant => match assistant::render(ui, &mut self.state) {
+                assistant::AssistantAction::None => {}
+                assistant::AssistantAction::SendMessage(text) => self.send_chat_message(text),
+                assistant::AssistantAction::ClearChat => self.state.chat_history.clear(),
+            },
             SettingsPage::RegisteredGames => {
                 match games::render_registered_games(ui, &mut self.state) {
                     games::GamesAction::None => {}

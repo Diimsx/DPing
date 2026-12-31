@@ -60,6 +60,10 @@ pub enum IpcRequest {
     UpdateConfig(AppConfig),
     SubmitAdminTicket,
     RequestAiConsult { prompt_note: Option<String> },
+    SendChatMessage {
+        history: Vec<crate::integrations::ChatTurn>,
+        message: String,
+    },
     ToggleAutostart(bool),
     DisableDetectedVpns,
     RestoreDisabledVpns,
@@ -74,6 +78,7 @@ pub enum IpcResponse {
     Status(EngineStatusSnapshot),
     ConfigUpdated,
     AiReply(String),
+    ChatReply(String),
     TicketSubmitted,
     AutostartUpdated(bool),
     VpnActionResult(String),

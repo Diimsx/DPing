@@ -55,6 +55,19 @@ pub(crate) fn render_system_page(ui: &mut egui::Ui, state: &mut DpingUiState) ->
 
     theme::section_divider(ui);
 
+    if theme::setting_toggle_row(
+        ui,
+        "Kirim Otomatis Laporan Masalah Baru (Tersanitasi)",
+        "Jika server proxy DPing aktif, tiket masalah berulang otomatis terkirim ke developer tanpa perlu mengisi webhook. Semua IP/MAC/SSID/username disamarkan.",
+        &mut state.config.admin_log.opt_in_auto_send,
+    )
+    .changed()
+    {
+        action = SettingsAction::SaveConfig;
+    }
+
+    theme::section_divider(ui);
+
     theme::section_header(ui, "Pembaruan Aplikasi", None);
     ui.add_space(theme::SP_SM);
     ui.horizontal_wrapped(|ui| {
@@ -302,26 +315,35 @@ pub(crate) fn render_developer_page(ui: &mut egui::Ui, state: &mut DpingUiState)
 
     theme::section_divider(ui);
 
-    // Admin ticket log.
-    theme::section_header(ui, "Log Masalah Baru ke Admin", None);
+    // Admin ticket log & optional advanced overrides (hidden from casual users).
+    theme::section_header(ui, "Laporan & Konfigurasi Lanjutan", None);
     ui.add_space(theme::SP_SM);
-    if theme::setting_toggle_row(
-        ui,
-        "Penandaan Otomatis Tiket Baru",
-        "Opt-in: menandai masalah berulang yang belum dikenali agar siap dikirim manual ke admin.",
-        &mut state.config.admin_log.opt_in_auto_send,
-    )
-    .changed()
-    {
-        action = SettingsAction::SaveConfig;
-    }
+
+    let has_proxy = !state.config.service_base_url.trim().is_empty();
+    let report_status = if has_proxy {
+        "Laporan masalah tersanitasi terhubung otomatis ke server proxy developer (tanpa perlu URL webhook)."
+    } else {
+        "Server proxy developer belum diisi (service_base_url). Deploy Cloudflare Worker gratis di folder worker/ agar laporan & chatbot AI aktif otomatis untuk semua pengguna."
+    };
+    ui.label(RichText::new(report_status).color(theme::TEXT_MUTED).size(theme::FS_LABEL));
     ui.add_space(theme::SP_SM);
-    ui.horizontal(|ui| {
-        ui.label("Webhook Admin:");
-        ui.add(
-            egui::TextEdit::singleline(&mut state.config.admin_log.endpoint_url)
-                .desired_width(320.0),
-        );
+
+    ui.collapsing("Konfigurasi Proxy / Webhook Manual (Opsional)", |ui| {
+        ui.horizontal(|ui| {
+            ui.label("Server Proxy (Worker):");
+            ui.add(
+                egui::TextEdit::singleline(&mut state.config.service_base_url)
+                    .hint_text("https://dping-proxy.xxx.workers.dev")
+                    .desired_width(320.0),
+            );
+        });
+        ui.horizontal(|ui| {
+            ui.label("Webhook Admin (Legacy):");
+            ui.add(
+                egui::TextEdit::singleline(&mut state.config.admin_log.endpoint_url)
+                    .desired_width(320.0),
+            );
+        });
     });
 
     let ticket_opt = state
@@ -349,11 +371,12 @@ pub(crate) fn render_developer_page(ui: &mut egui::Ui, state: &mut DpingUiState)
             );
         });
     });
-    let can_send_ticket =
-        ticket_opt.is_some() && !state.config.admin_log.endpoint_url.trim().is_empty();
+    let can_send_ticket = ticket_opt.is_some()
+        && (!state.config.service_base_url.trim().is_empty()
+            || !state.config.admin_log.endpoint_url.trim().is_empty());
     ui.horizontal(|ui| {
         if ui
-            .add_enabled(can_send_ticket, egui::Button::new("Kirim Tiket ke Admin"))
+            .add_enabled(can_send_ticket, egui::Button::new("Kirim Tiket Sekarang"))
             .clicked()
         {
             action = SettingsAction::SubmitAdminTicket;

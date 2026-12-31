@@ -14,6 +14,7 @@ pub(crate) enum ChecksAction {
     MeasureBufferbloatIdle,
     MeasureBufferbloatLoaded,
     CheckWarp,
+    OpenRouterPage,
     DisableVpns,
     RestoreVpns,
     Elevate,
@@ -108,12 +109,12 @@ pub(crate) fn render(ui: &mut egui::Ui, state: &DpingUiState) -> ChecksAction {
                 BufferbloatGrade::Moderate => (
                     theme::WARN,
                     "Sedang",
-                    "Ada antrean di router (30–100 ms). Aktifkan QoS / SQM (fq_codel/CAKE) atau jeda unduhan saat bermain.",
+                    "Ada antrean di router (30–100 ms). Jeda unduhan/streaming di perangkat lain saat bermain, atau aktifkan fitur pengatur antrean (QoS/SQM) di halaman router.",
                 ),
                 BufferbloatGrade::Severe => (
                     theme::BAD,
                     "Parah",
-                    "Bufferbloat berat (>100 ms). Paket game tertahan di router saat jaringan sibuk; prioritaskan SQM/CAKE.",
+                    "Antrean router cukup parah (>100 ms). Paket game tertahan di belakang unduhan besar; jeda unduhan atau aktifkan fitur QoS/SQM di halaman router.",
                 ),
             };
             theme::subtle_frame().show(ui, |ui| {
@@ -368,8 +369,19 @@ pub(crate) fn render(ui: &mut egui::Ui, state: &DpingUiState) -> ChecksAction {
 
     theme::section_divider(ui);
 
-    // 4. Honest scope guide.
-    theme::section_header(ui, "Panduan Singkat", None);
+    // 4. Honest scope guide (beginner-friendly copy + router shortcut).
+    ui.horizontal(|ui| {
+        theme::section_header(
+            ui,
+            "Panduan Singkat",
+            Some("SQM/QoS adalah fitur pengatur antrean di dalam router agar unduhan besar tidak mengganggu paket game. Fitur ini tidak bisa diubah dari Windows."),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if theme::secondary_button(ui, "Buka Halaman Router").clicked() {
+                action = ChecksAction::OpenRouterPage;
+            }
+        });
+    });
     ui.add_space(theme::SP_SM);
     egui::Grid::new("scope_guide_grid")
         .num_columns(3)
@@ -382,13 +394,13 @@ pub(crate) fn render(ui: &mut egui::Ui, state: &DpingUiState) -> ChecksAction {
             ui.end_row();
 
             ui.label("Ping naik saat unduhan");
-            ui.label("Bufferbloat router / Wi-Fi");
-            ui.label("Aktifkan SQM/CAKE atau jeda unduhan");
+            ui.label("Antrean padat di router / Wi-Fi");
+            ui.label("Jeda unduhan latar atau aktifkan QoS/SQM di router");
             ui.end_row();
 
             ui.label("Ping tinggi walau santai");
             ui.label("Jalur ISP atau VPN aktif");
-            ui.label("Matikan VPN/tunnel atau cek rute ISP");
+            ui.label("Matikan VPN/tunnel atau hubungi ISP");
             ui.end_row();
 
             ui.label("Ping bagus tapi putus-putus");

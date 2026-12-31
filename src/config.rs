@@ -48,6 +48,8 @@ pub struct AdminLogConfig {
 }
 
 pub const DEFAULT_GITHUB_RELEASE_REPO: &str = "Diimsx/DPing";
+/// Optional default Cloudflare Worker proxy URL compiled in (no secrets are ever embedded).
+pub const DEFAULT_SERVICE_BASE_URL: &str = "";
 
 fn default_true() -> bool {
     true
@@ -55,6 +57,12 @@ fn default_true() -> bool {
 
 fn default_release_repo() -> String {
     DEFAULT_GITHUB_RELEASE_REPO.to_string()
+}
+
+fn default_service_base_url() -> String {
+    option_env!("DPING_SERVICE_URL")
+        .unwrap_or(DEFAULT_SERVICE_BASE_URL)
+        .to_string()
 }
 
 /// Root persisted DPing configuration.
@@ -70,6 +78,8 @@ pub struct AppConfig {
     pub admin_log: AdminLogConfig,
     #[serde(default = "default_release_repo")]
     pub github_release_repo: String,
+    #[serde(default = "default_service_base_url")]
+    pub service_base_url: String,
 }
 
 /// Returns the built-in catalog of popular multiplayer games so users can enable them in 1 click.
@@ -134,6 +144,7 @@ impl Default for AppConfig {
             ai: AiConfig::default(),
             admin_log: AdminLogConfig::default(),
             github_release_repo: default_release_repo(),
+            service_base_url: default_service_base_url(),
         }
     }
 }

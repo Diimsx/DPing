@@ -289,6 +289,14 @@ const PROTECTED_SERVICE_NAMES: &[&str] = &[
     "dosvc",
     "usosvc",
     "bits",
+    // Built-in Windows remote-access / VPN transport services (must never be stopped).
+    "sstpsvc",
+    "rasman",
+    "rasauto",
+    "ikeext",
+    "policyagent",
+    "remoteaccess",
+    "sharedaccess",
 ];
 
 /// Returns `true` when a running Windows service appears to belong to ANY VPN/tunnel software
@@ -1016,6 +1024,57 @@ pub fn collect_local_pii_context() -> PiiContext {
     pii
 }
 
+/// Detects the active adapter's private IPv4 default gateway so the UI can open the router page.
+pub fn detect_default_gateway_ipv4() -> Option<Ipv4Addr> {
+    use crate::win::{NetworkProber, WinNetworkProber};
+
+    let if_index = WinNetworkProber
+        .best_interface_for(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)))
+        .ok()?;
+    let mut size = 16_384u32;
+    let mut buf: Vec<u64> = Vec::new();
+    for _ in 0..4 {
+        let words = (size as usize).div_ceil(size_of::<u64>()).max(1);
+        buf.resize(words, 0);
+        size = (buf.len() * size_of::<u64>()) as u32;
+        let ret = unsafe {
+            GetAdaptersAddresses(
+                AF_UNSPEC.0 as u32,
+                GAA_FLAG_INCLUDE_GATEWAYS,
+                None,
+                Some(buf.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>()),
+                &mut size,
+            )
+        };
+        if ret == 0 {
+            let mut cur = buf.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+            while !cur.is_null() {
+                let ad = unsafe { &*cur };
+                if unsafe { ad.Anonymous1.Anonymous.IfIndex } == if_index {
+                    let mut gw = ad.FirstGatewayAddress;
+                    while !gw.is_null() {
+                        let node = unsafe { &*gw };
+                        if let Some(IpAddr::V4(v4)) =
+                            unsafe { sockaddr_to_ip(node.Address.lpSockaddr, node.Address.iSockaddrLength) }
+                        {
+                            if v4.is_private() {
+                                return Some(v4);
+                            }
+                        }
+                        gw = node.Next;
+                    }
+                }
+                cur = ad.Next;
+            }
+            return None;
+        }
+        if ret != ERROR_BUFFER_OVERFLOW.0 {
+            return None;
+        }
+    }
+    None
+}
+
 /// Severity grade for local idle-vs-loaded bufferbloat latency increase.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BufferbloatGrade {
@@ -1320,6 +1379,16 @@ mod tests {
             "WinDefend",
             "Microsoft Defender Antivirus Service",
             Some("MsMpEng.exe"),
+        ));
+        assert!(!is_vpn_service_candidate(
+            "SstpSvc",
+            "Secure Socket Tunneling Protocol Service",
+            Some("svchost.exe"),
+        ));
+        assert!(!is_vpn_service_candidate(
+            "RasMan",
+            "Remote Access Connection Manager",
+            Some("svchost.exe"),
         ));
     }
 

@@ -35,7 +35,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::config::AppConfig;
 use crate::engine::{DpingEngine, EngineMode, EngineStatusSnapshot, TrayIndicator};
 use crate::integrations::{
-    consult_ai_readonly_with_pii, format_copyable_ai_prompt, submit_admin_ticket,
+    consult_ai_readonly_with_pii, consult_proxy_chat, format_copyable_ai_prompt,
+    submit_admin_ticket, submit_proxy_report,
 };
 use crate::ipc::{DPING_PIPE_NAME, IpcRequest, IpcResponse, start_pipe_server};
 use crate::storage::{DataPaths, write_atomic};
@@ -368,6 +369,7 @@ pub fn run_tray_daemon(data_paths: DataPaths) -> Result<(), Box<dyn Error>> {
     let engine_paths = data_paths.clone();
     let engine_status_out = Arc::clone(&shared_status);
     let engine_pending_cfg = Arc::clone(&pending_cfg);
+    let engine_shared_cfg = Arc::clone(&shared_cfg);
     let engine_shutdown = Arc::clone(&shutdown_flag);
     let engine_thread = thread::Builder::new()
         .name("dping-engine-loop".to_string())
@@ -389,6 +391,7 @@ pub fn run_tray_daemon(data_paths: DataPaths) -> Result<(), Box<dyn Error>> {
             }
 
             let mut idle_ticks = 0u32;
+            let mut last_auto_reported_sig: Option<String> = None;
             while !engine_shutdown.load(Ordering::SeqCst) && !SESSION_ENDING.load(Ordering::SeqCst) {
                 if let Ok(mut slot) = engine_pending_cfg.lock() {
                     if let Some(updated) = slot.take() {
@@ -399,6 +402,35 @@ pub fn run_tray_daemon(data_paths: DataPaths) -> Result<(), Box<dyn Error>> {
                 let _ = engine.poll_tick();
                 let snap = engine.status_snapshot();
                 let is_idle = snap.active_game.is_none();
+
+                // Opt-in automatic sanitized ticket reporting (zero webhook URL needed by users
+                // when the developer Cloudflare Worker proxy URL is configured).
+                if let Some(ticket) = snap
+                    .latest_report
+                    .as_ref()
+                    .and_then(|r| r.unknown_issue_ticket.clone())
+                {
+                    if last_auto_reported_sig.as_deref() != Some(ticket.issue_signature.as_str()) {
+                        let cfg_snap = engine_shared_cfg.lock().ok().map(|c| c.clone());
+                        if let Some(c) = cfg_snap {
+                            if c.admin_log.opt_in_auto_send {
+                                let proxy_url = c.service_base_url.trim().to_string();
+                                let legacy_url = c.admin_log.endpoint_url.trim().to_string();
+                                if !proxy_url.is_empty() || !legacy_url.is_empty() {
+                                    last_auto_reported_sig = Some(ticket.issue_signature.clone());
+                                    thread::spawn(move || {
+                                        if !proxy_url.is_empty() {
+                                            let _ = submit_proxy_report(&proxy_url, &ticket);
+                                        } else {
+                                            let _ = submit_admin_ticket(&legacy_url, &ticket);
+                                        }
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+
                 if let Ok(mut guard) = engine_status_out.lock() {
                     *guard = snap;
                 }
@@ -470,13 +502,18 @@ pub fn run_tray_daemon(data_paths: DataPaths) -> Result<(), Box<dyn Error>> {
             IpcResponse::ConfigUpdated
         }
         IpcRequest::SubmitAdminTicket => {
-            let endpoint = ipc_cfg
+            let (proxy_url, legacy_url) = ipc_cfg
                 .lock()
-                .map(|c| c.admin_log.endpoint_url.clone())
+                .map(|c| {
+                    (
+                        c.service_base_url.trim().to_string(),
+                        c.admin_log.endpoint_url.trim().to_string(),
+                    )
+                })
                 .unwrap_or_default();
-            if endpoint.trim().is_empty() {
+            if proxy_url.is_empty() && legacy_url.is_empty() {
                 return IpcResponse::Error(
-                    "URL endpoint log admin belum dikonfigurasi.".to_string(),
+                    "Layanan laporan otomatis belum dikonfigurasi.".to_string(),
                 );
             }
             let ticket = ipc_status
@@ -488,10 +525,63 @@ pub fn run_tray_daemon(data_paths: DataPaths) -> Result<(), Box<dyn Error>> {
                     "Belum ada tiket masalah berulang yang siap dikirim.".to_string(),
                 );
             };
-            match submit_admin_ticket(&endpoint, &ticket) {
+            let res = if !proxy_url.is_empty() {
+                submit_proxy_report(&proxy_url, &ticket)
+            } else {
+                submit_admin_ticket(&legacy_url, &ticket)
+            };
+            match res {
                 Ok(()) => IpcResponse::TicketSubmitted,
                 Err(err) => IpcResponse::Error(err.to_string()),
             }
+        }
+        IpcRequest::SendChatMessage { history, message } => {
+            let cfg_snap = match ipc_cfg.lock() {
+                Ok(c) => c.clone(),
+                Err(_) => return IpcResponse::Error("gagal membaca konfigurasi AI".to_string()),
+            };
+            let bundle = ipc_status
+                .lock()
+                .ok()
+                .and_then(|s| s.latest_report.as_ref().and_then(|r| r.latest_bundle.clone()));
+            let live_pii = collect_local_pii_context();
+
+            let proxy_url = cfg_snap.service_base_url.trim();
+            if !proxy_url.is_empty() {
+                return match consult_proxy_chat(
+                    proxy_url,
+                    bundle.as_ref(),
+                    &history,
+                    &message,
+                    &live_pii,
+                ) {
+                    Ok(reply) => IpcResponse::ChatReply(reply),
+                    Err(err) => IpcResponse::Error(err.to_string()),
+                };
+            }
+
+            if cfg_snap.ai.enabled {
+                if let Some(enc_key) = cfg_snap.ai.encrypted_api_key_b64.as_deref() {
+                    if let Ok(api_key) = WinPrivilegeManager.dpapi_decrypt(enc_key) {
+                        let safe_bundle = bundle.unwrap_or_default();
+                        return match consult_ai_readonly_with_pii(
+                            &cfg_snap.ai,
+                            &api_key,
+                            &safe_bundle,
+                            Some(&message),
+                            &live_pii,
+                        ) {
+                            Ok(reply) => IpcResponse::ChatReply(reply),
+                            Err(err) => IpcResponse::Error(err.to_string()),
+                        };
+                    }
+                }
+            }
+
+            IpcResponse::Error(
+                "Asisten AI belum dihubungkan ke server proxy gratis (service_base_url kosong). Deploy worker Cloudflare di folder worker/ atau isi API key pribadi di Detail Teknis."
+                    .to_string(),
+            )
         }
         IpcRequest::RequestAiConsult { prompt_note } => {
             let ai_cfg = match ipc_cfg.lock() {
