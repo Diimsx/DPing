@@ -1,7 +1,7 @@
 use eframe::egui::{self, RichText};
 
 use crate::config::{AppConfig, GameEntry, builtin_game_catalog};
-use crate::win::process::detect_running_gui_apps;
+use crate::win::process::{detect_running_gui_apps, pick_exe_file_dialog};
 
 use super::DpingUiState;
 use super::theme::{self, IconKind};
@@ -471,9 +471,19 @@ pub(crate) fn render_registered_games(ui: &mut egui::Ui, state: &mut DpingUiStat
     action
 }
 
-/// Dedicated Safelist & Opt-In Suspend page.
+/// Dedicated Safelist & Opt-In Suspend page with running-app picker and File Explorer browse.
 pub(crate) fn render_safelist_page(ui: &mut egui::Ui, state: &mut DpingUiState) -> GamesAction {
     let mut action = GamesAction::None;
+
+    let add_unique = |list: &mut Vec<String>, exe: &str| -> bool {
+        let trimmed = exe.trim();
+        if !trimmed.is_empty() && !list.iter().any(|s| s.eq_ignore_ascii_case(trimmed)) {
+            list.push(trimmed.to_string());
+            true
+        } else {
+            false
+        }
+    };
 
     theme::section_header(
         ui,
@@ -495,25 +505,69 @@ pub(crate) fn render_safelist_page(ui: &mut egui::Ui, state: &mut DpingUiState) 
         action = GamesAction::SaveConfig;
     }
     ui.add_space(theme::SP_SM);
+
+    ui.horizontal_wrapped(|ui| {
+        if theme::primary_button(ui, "Pilih File (.exe)...").clicked() {
+            if let Some(exe) = pick_exe_file_dialog() {
+                if add_unique(&mut state.config.strict_safelist, &exe) {
+                    state.toast = Some((format!("{exe} ditambahkan ke Safelist."), false));
+                    action = GamesAction::SaveConfig;
+                }
+            }
+        }
+        if theme::secondary_button(ui, "Segarkan Aplikasi Aktif").clicked() {
+            state.detected_apps = detect_running_gui_apps();
+            state.selected_detected_idx = if state.detected_apps.is_empty() {
+                None
+            } else {
+                Some(0)
+            };
+        }
+    });
+    if !state.detected_apps.is_empty() {
+        ui.add_space(theme::SP_XS);
+        ui.horizontal_wrapped(|ui| {
+            let sel_label = state
+                .selected_detected_idx
+                .and_then(|i| state.detected_apps.get(i))
+                .map(|a| format!("{} ({})", a.display_name, a.exe_name))
+                .unwrap_or_else(|| "Pilih aplikasi aktif...".to_string());
+            egui::ComboBox::from_id_salt("safelist_app_picker")
+                .selected_text(sel_label)
+                .width(300.0)
+                .show_ui(ui, |ui| {
+                    for (idx, app) in state.detected_apps.iter().enumerate() {
+                        let row = format!("{} ({})", app.display_name, app.exe_name);
+                        ui.selectable_value(&mut state.selected_detected_idx, Some(idx), row);
+                    }
+                });
+            if theme::secondary_button(ui, "+ Tambah ke Safelist").clicked() {
+                if let Some(app) = state
+                    .selected_detected_idx
+                    .and_then(|i| state.detected_apps.get(i))
+                    .cloned()
+                {
+                    if add_unique(&mut state.config.strict_safelist, &app.exe_name) {
+                        state.toast =
+                            Some((format!("{} ditambahkan ke Safelist.", app.exe_name), false));
+                        action = GamesAction::SaveConfig;
+                    }
+                }
+            }
+        });
+    }
+    ui.add_space(theme::SP_XS);
     ui.horizontal(|ui| {
         ui.add(
             egui::TextEdit::singleline(&mut state.new_safelist_exe)
-                .hint_text("Contoh: obs64.exe")
+                .hint_text("Atau ketik manual, mis. obs64.exe")
                 .desired_width(240.0),
         );
-        if theme::primary_button(ui, "Tambahkan").clicked() {
-            let exe = state.new_safelist_exe.trim();
-            if !exe.is_empty()
-                && !state
-                    .config
-                    .strict_safelist
-                    .iter()
-                    .any(|s| s.eq_ignore_ascii_case(exe))
-            {
-                state.config.strict_safelist.push(exe.to_string());
-                state.new_safelist_exe.clear();
-                action = GamesAction::SaveConfig;
-            }
+        if theme::secondary_button(ui, "Tambah").clicked()
+            && add_unique(&mut state.config.strict_safelist, &state.new_safelist_exe)
+        {
+            state.new_safelist_exe.clear();
+            action = GamesAction::SaveConfig;
         }
     });
 
@@ -539,25 +593,41 @@ pub(crate) fn render_safelist_page(ui: &mut egui::Ui, state: &mut DpingUiState) 
         action = GamesAction::SaveConfig;
     }
     ui.add_space(theme::SP_SM);
+
+    ui.horizontal_wrapped(|ui| {
+        if theme::secondary_button(ui, "Pilih File (.exe)...").clicked() {
+            if let Some(exe) = pick_exe_file_dialog() {
+                if add_unique(&mut state.config.auto_suspend_opt_in, &exe) {
+                    state.toast = Some((format!("{exe} ditambahkan ke Opt-In."), false));
+                    action = GamesAction::SaveConfig;
+                }
+            }
+        }
+        if !state.detected_apps.is_empty() && theme::secondary_button(ui, "+ Tambah Aplikasi Terpilih").clicked() {
+            if let Some(app) = state
+                .selected_detected_idx
+                .and_then(|i| state.detected_apps.get(i))
+                .cloned()
+            {
+                if add_unique(&mut state.config.auto_suspend_opt_in, &app.exe_name) {
+                    state.toast = Some((format!("{} ditambahkan ke Opt-In.", app.exe_name), false));
+                    action = GamesAction::SaveConfig;
+                }
+            }
+        }
+    });
+    ui.add_space(theme::SP_XS);
     ui.horizontal(|ui| {
         ui.add(
             egui::TextEdit::singleline(&mut state.new_suspend_exe)
-                .hint_text("Contoh: OneDrive.exe")
+                .hint_text("Atau ketik manual, mis. OneDrive.exe")
                 .desired_width(240.0),
         );
-        if theme::secondary_button(ui, "Tambah Opt-In").clicked() {
-            let exe = state.new_suspend_exe.trim();
-            if !exe.is_empty()
-                && !state
-                    .config
-                    .auto_suspend_opt_in
-                    .iter()
-                    .any(|s| s.eq_ignore_ascii_case(exe))
-            {
-                state.config.auto_suspend_opt_in.push(exe.to_string());
-                state.new_suspend_exe.clear();
-                action = GamesAction::SaveConfig;
-            }
+        if theme::secondary_button(ui, "Tambah Opt-In").clicked()
+            && add_unique(&mut state.config.auto_suspend_opt_in, &state.new_suspend_exe)
+        {
+            state.new_suspend_exe.clear();
+            action = GamesAction::SaveConfig;
         }
     });
 

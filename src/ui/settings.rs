@@ -1,7 +1,11 @@
 use eframe::egui::{self, RichText};
 
-use crate::config::AiProvider;
+use crate::config::{AiProvider, resolve_service_base_url};
 use crate::integrations::format_copyable_ai_prompt;
+use crate::storage::{
+    export_session_logs_json, format_session_logs_for_ai, load_recent_session_summaries,
+};
+use crate::win::process::pick_save_json_dialog;
 use crate::win::{PrivilegeManager, WinPrivilegeManager};
 
 use super::DpingUiState;
@@ -13,11 +17,13 @@ pub(crate) enum SettingsAction {
     ToggleAutostart(bool),
     SubmitAdminTicket,
     CheckRelease,
+    InstallUpdate,
     ConsultAi,
     OpenDeveloper,
+    AnalyzeLogsWithAi(String),
 }
 
-/// Discord `System`-style page with crisp pill toggle rows.
+/// Discord `System`-style page with crisp pill toggle rows and in-app updater.
 pub(crate) fn render_system_page(ui: &mut egui::Ui, state: &mut DpingUiState) -> SettingsAction {
     let mut action = SettingsAction::None;
 
@@ -77,10 +83,33 @@ pub(crate) fn render_system_page(ui: &mut egui::Ui, state: &mut DpingUiState) ->
                 .desired_width(220.0),
         );
         if ui
-            .add_enabled(!state.checking_release, egui::Button::new("Cek Versi Terbaru"))
+            .add_enabled(
+                !state.checking_release && !state.installing_update,
+                egui::Button::new("Cek Versi Terbaru"),
+            )
             .clicked()
         {
             action = SettingsAction::CheckRelease;
+        }
+        if let Some(rel) = &state.latest_release {
+            let lbl = if state.installing_update {
+                "Mengunduh & memverifikasi...".to_string()
+            } else {
+                format!("Unduh & Pasang v{}", rel.version)
+            };
+            if ui
+                .add_enabled(
+                    !state.installing_update,
+                    egui::Button::new(RichText::new(lbl).color(egui::Color32::WHITE).strong())
+                        .fill(theme::ACCENT)
+                        .stroke(egui::Stroke::new(1.0, theme::ACCENT_HOVER))
+                        .corner_radius(egui::CornerRadius::same(theme::R_SM))
+                        .min_size(egui::vec2(0.0, 30.0)),
+                )
+                .clicked()
+            {
+                action = SettingsAction::InstallUpdate;
+            }
         }
     });
     if let Some(msg) = &state.release_status {
@@ -100,7 +129,7 @@ pub(crate) fn render_system_page(ui: &mut egui::Ui, state: &mut DpingUiState) ->
         ui,
         IconKind::Code,
         "Detail Teknis & Developer",
-        "Traceroute hop, trafik per aplikasi (ETW), konsultasi AI opsional, dan log admin.",
+        "Traceroute hop, riwayat log JSON, export untuk AI, dan pengaturan lanjutan.",
     )
     .clicked()
     {
@@ -110,7 +139,7 @@ pub(crate) fn render_system_page(ui: &mut egui::Ui, state: &mut DpingUiState) ->
     action
 }
 
-/// Discord `Developer`-style page containing advanced sanitized diagnostics, AI, and webhook logs.
+/// Discord `Developer`-style page containing advanced sanitized diagnostics, logs export, and proxy overrides.
 pub(crate) fn render_developer_page(ui: &mut egui::Ui, state: &mut DpingUiState) -> SettingsAction {
     let mut action = SettingsAction::None;
 
@@ -131,9 +160,21 @@ pub(crate) fn render_developer_page(ui: &mut egui::Ui, state: &mut DpingUiState)
         theme::card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(RichText::new(format!("Game: {}", bundle.game_name)).strong());
-            ui.label(RichText::new(format!("Arah trafik: {}", bundle.traffic_direction)).color(theme::TEXT_MUTED).size(theme::FS_LABEL));
-            ui.label(RichText::new(format!("Adapter: {}", bundle.adapter_summary)).color(theme::TEXT_MUTED).size(theme::FS_LABEL));
-            ui.label(RichText::new(format!("Kesimpulan lokal: {}", bundle.diagnosis_summary)).color(theme::TEXT_MUTED).size(theme::FS_LABEL));
+            ui.label(
+                RichText::new(format!("Arah trafik: {}", bundle.traffic_direction))
+                    .color(theme::TEXT_MUTED)
+                    .size(theme::FS_LABEL),
+            );
+            ui.label(
+                RichText::new(format!("Adapter: {}", bundle.adapter_summary))
+                    .color(theme::TEXT_MUTED)
+                    .size(theme::FS_LABEL),
+            );
+            ui.label(
+                RichText::new(format!("Kesimpulan lokal: {}", bundle.diagnosis_summary))
+                    .color(theme::TEXT_MUTED)
+                    .size(theme::FS_LABEL),
+            );
         });
 
         ui.add_space(theme::SP_MD);
@@ -209,131 +250,197 @@ pub(crate) fn render_developer_page(ui: &mut egui::Ui, state: &mut DpingUiState)
 
     theme::section_divider(ui);
 
-    // Optional AI consultation.
+    // Session Logs Viewer & JSON Export (for AI inspection or sharing safely).
     theme::section_header(
         ui,
-        "Konsultasi AI Opsional (Read-Only, DPAPI)",
-        Some("Gunakan API key Anda sendiri. Kunci disimpan terenkripsi dengan Windows DPAPI."),
+        "Riwayat Log Sesi (Tersanitasi)",
+        Some("Export sebagai JSON untuk dibagikan atau kirim langsung ke Asisten AI untuk analisa spike berulang."),
     );
     ui.add_space(theme::SP_SM);
 
-    if theme::setting_toggle_row(
-        ui,
-        "Aktifkan Konsultasi AI",
-        "Hanya membaca ringkasan tersanitasi; AI tidak dapat mengubah sistem Anda.",
-        &mut state.config.ai.enabled,
-    )
-    .changed()
-    {
-        action = SettingsAction::SaveConfig;
-    }
-    ui.add_space(theme::SP_SM);
-
-    ui.horizontal(|ui| {
-        ui.label("Penyedia:");
-        ui.selectable_value(
-            &mut state.config.ai.provider,
-            AiProvider::OpenAiCompatible,
-            "OpenAI-Compatible",
+    let recent_logs = load_recent_session_summaries(&state.data_paths.logs_dir, 8);
+    if recent_logs.is_empty() {
+        ui.label(
+            RichText::new("Belum ada log sesi tersimpan.")
+                .color(theme::TEXT_MUTED)
+                .size(theme::FS_LABEL),
         );
-        ui.selectable_value(&mut state.config.ai.provider, AiProvider::Gemini, "Gemini");
-    });
-    ui.horizontal(|ui| {
-        ui.label("Endpoint:");
-        ui.add(egui::TextEdit::singleline(&mut state.config.ai.endpoint_url).desired_width(360.0));
-    });
-    ui.horizontal(|ui| {
-        ui.label("Model:");
-        ui.add(egui::TextEdit::singleline(&mut state.config.ai.model).desired_width(220.0));
-    });
-    ui.horizontal_wrapped(|ui| {
-        ui.label("API Key baru:");
-        ui.add(
-            egui::TextEdit::singleline(&mut state.plain_ai_key_input)
-                .password(true)
-                .desired_width(220.0),
-        );
-        if theme::secondary_button(ui, "Enkripsi & Simpan").clicked() {
-            let plain = state.plain_ai_key_input.trim();
-            if plain.is_empty() {
-                state.toast = Some(("Masukkan API key terlebih dahulu.".to_string(), true));
-            } else {
-                match WinPrivilegeManager.dpapi_encrypt(plain) {
-                    Ok(cipher) => {
-                        state.config.ai.encrypted_api_key_b64 = Some(cipher);
-                        state.plain_ai_key_input.clear();
-                        action = SettingsAction::SaveConfig;
-                    }
-                    Err(err) => {
-                        state.toast = Some((format!("Enkripsi DPAPI gagal: {err}"), true));
+    } else {
+        egui::Grid::new("session_logs_grid")
+            .striped(true)
+            .min_col_width(80.0)
+            .show(ui, |ui| {
+                ui.label(RichText::new("Game").color(theme::TEXT_DIM).strong());
+                ui.label(RichText::new("Sampel").color(theme::TEXT_DIM).strong());
+                ui.label(RichText::new("Router Max").color(theme::TEXT_DIM).strong());
+                ui.label(RichText::new("Server Max").color(theme::TEXT_DIM).strong());
+                ui.label(RichText::new("Ringkasan").color(theme::TEXT_DIM).strong());
+                ui.end_row();
+                for s in &recent_logs {
+                    ui.label(&s.game_name);
+                    ui.label(s.sample_count.to_string());
+                    ui.label(
+                        s.max_gateway_ms
+                            .map(|v| format!("{v:.0} ms"))
+                            .unwrap_or_else(|| "-".to_string()),
+                    );
+                    ui.label(
+                        s.max_anchor_ms
+                            .map(|v| format!("{v:.0} ms"))
+                            .unwrap_or_else(|| "-".to_string()),
+                    );
+                    let short: String = s.diagnosis_summary.chars().take(52).collect();
+                    ui.label(short);
+                    ui.end_row();
+                }
+            });
+        ui.add_space(theme::SP_SM);
+        ui.horizontal_wrapped(|ui| {
+            if theme::primary_button(ui, "Export Log JSON").clicked() {
+                if let Some(dest) = pick_save_json_dialog("dping-logs-tersanitasi.json") {
+                    match export_session_logs_json(&state.data_paths.logs_dir, &dest) {
+                        Ok(n) => {
+                            state.toast = Some((
+                                format!("Berhasil export {n} sesi ke {}", dest.display()),
+                                false,
+                            ));
+                        }
+                        Err(err) => {
+                            state.toast = Some((format!("Gagal export log: {err}"), true));
+                        }
                     }
                 }
             }
-        }
-        if state.config.ai.encrypted_api_key_b64.is_some()
-            && theme::secondary_button(ui, "Hapus Kunci").clicked()
-        {
-            state.config.ai.encrypted_api_key_b64 = None;
-            action = SettingsAction::SaveConfig;
-        }
-    });
-    ui.label(
-        RichText::new(if state.config.ai.encrypted_api_key_b64.is_some() {
-            "Status kunci: tersimpan terenkripsi dengan Windows DPAPI."
-        } else {
-            "Status kunci: belum ada."
-        })
-        .color(theme::TEXT_DIM)
-        .size(theme::FS_CAPTION),
-    );
-    ui.add_space(theme::SP_SM);
-    ui.horizontal_wrapped(|ui| {
-        ui.add(
-            egui::TextEdit::singleline(&mut state.ai_note_input)
-                .hint_text("Catatan tambahan untuk AI (opsional)")
-                .desired_width(280.0),
-        );
-        let can_consult = state.config.ai.enabled && !state.ai_loading;
-        if ui
-            .add_enabled(can_consult, egui::Button::new("Konsultasikan ke AI"))
-            .clicked()
-        {
-            action = SettingsAction::ConsultAi;
-        }
-        if state.ai_loading {
-            ui.label(RichText::new("Mengirim...").color(theme::TEXT_MUTED));
-        }
-    });
-    if let Some(reply) = &state.ai_reply {
-        ui.add_space(theme::SP_SM);
-        theme::subtle_frame().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(RichText::new("Saran AI (Read-Only)").strong());
-            ui.label(reply);
+            if theme::secondary_button(ui, "Salin Ringkasan Log").clicked() {
+                let digest = format_session_logs_for_ai(&state.data_paths.logs_dir, 8);
+                ui.ctx().copy_text(digest);
+                state.toast = Some(("Ringkasan log disalin ke clipboard.".to_string(), false));
+            }
+            if theme::secondary_button(ui, "Analisa dengan Asisten AI").clicked() {
+                let digest = format_session_logs_for_ai(&state.data_paths.logs_dir, 5);
+                action = SettingsAction::AnalyzeLogsWithAi(format!(
+                    "Tolong analisa riwayat log sesi saya ini dan jelaskan penyebab utama spike ping beserta solusinya:\n{digest}"
+                ));
+            }
         });
     }
 
     theme::section_divider(ui);
 
-    // Admin ticket log & optional advanced overrides (hidden from casual users).
+    // Optional personal API key consultation (for advanced users).
+    ui.collapsing("API Key AI Pribadi (Opsional / Lanjutan)", |ui| {
+        ui.add_space(theme::SP_XS);
+        if theme::setting_toggle_row(
+            ui,
+            "Pakai API Key Sendiri",
+            "Kunci disimpan terenkripsi dengan Windows DPAPI.",
+            &mut state.config.ai.enabled,
+        )
+        .changed()
+        {
+            action = SettingsAction::SaveConfig;
+        }
+        ui.add_space(theme::SP_SM);
+        ui.horizontal(|ui| {
+            ui.label("Penyedia:");
+            ui.selectable_value(
+                &mut state.config.ai.provider,
+                AiProvider::OpenAiCompatible,
+                "OpenAI-Compatible",
+            );
+            ui.selectable_value(&mut state.config.ai.provider, AiProvider::Gemini, "Gemini");
+        });
+        ui.horizontal(|ui| {
+            ui.label("Endpoint:");
+            ui.add(
+                egui::TextEdit::singleline(&mut state.config.ai.endpoint_url).desired_width(360.0),
+            );
+        });
+        ui.horizontal(|ui| {
+            ui.label("Model:");
+            ui.add(egui::TextEdit::singleline(&mut state.config.ai.model).desired_width(220.0));
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label("API Key baru:");
+            ui.add(
+                egui::TextEdit::singleline(&mut state.plain_ai_key_input)
+                    .password(true)
+                    .desired_width(220.0),
+            );
+            if theme::secondary_button(ui, "Enkripsi & Simpan").clicked() {
+                let plain = state.plain_ai_key_input.trim();
+                if plain.is_empty() {
+                    state.toast = Some(("Masukkan API key terlebih dahulu.".to_string(), true));
+                } else {
+                    match WinPrivilegeManager.dpapi_encrypt(plain) {
+                        Ok(cipher) => {
+                            state.config.ai.encrypted_api_key_b64 = Some(cipher);
+                            state.plain_ai_key_input.clear();
+                            action = SettingsAction::SaveConfig;
+                        }
+                        Err(err) => {
+                            state.toast = Some((format!("Enkripsi DPAPI gagal: {err}"), true));
+                        }
+                    }
+                }
+            }
+            if state.config.ai.encrypted_api_key_b64.is_some()
+                && theme::secondary_button(ui, "Hapus Kunci").clicked()
+            {
+                state.config.ai.encrypted_api_key_b64 = None;
+                action = SettingsAction::SaveConfig;
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut state.ai_note_input)
+                    .hint_text("Catatan tambahan untuk AI (opsional)")
+                    .desired_width(280.0),
+            );
+            let can_consult = state.config.ai.enabled && !state.ai_loading;
+            if ui
+                .add_enabled(can_consult, egui::Button::new("Konsultasikan ke AI"))
+                .clicked()
+            {
+                action = SettingsAction::ConsultAi;
+            }
+            if state.ai_loading {
+                ui.label(RichText::new("Mengirim...").color(theme::TEXT_MUTED));
+            }
+        });
+        if let Some(reply) = &state.ai_reply {
+            ui.add_space(theme::SP_SM);
+            theme::subtle_frame().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new("Saran AI (Read-Only)").strong());
+                ui.label(reply);
+            });
+        }
+    });
+
+    theme::section_divider(ui);
+
+    // Admin ticket log & optional proxy override.
     theme::section_header(ui, "Laporan & Konfigurasi Lanjutan", None);
     ui.add_space(theme::SP_SM);
 
-    let has_proxy = !state.config.service_base_url.trim().is_empty();
-    let report_status = if has_proxy {
-        "Laporan masalah tersanitasi terhubung otomatis ke server proxy developer (tanpa perlu URL webhook)."
+    let effective_proxy = resolve_service_base_url(&state.config.service_base_url).to_string();
+    let report_status = if !effective_proxy.is_empty() {
+        format!(
+            "Terhubung otomatis ke proxy developer ({effective_proxy}) — tidak perlu mengisi URL webhook."
+        )
     } else {
-        "Server proxy developer belum diisi (service_base_url). Deploy Cloudflare Worker gratis di folder worker/ agar laporan & chatbot AI aktif otomatis untuk semua pengguna."
+        "Server proxy developer belum diisi.".to_string()
     };
     ui.label(RichText::new(report_status).color(theme::TEXT_MUTED).size(theme::FS_LABEL));
     ui.add_space(theme::SP_SM);
 
     ui.collapsing("Konfigurasi Proxy / Webhook Manual (Opsional)", |ui| {
         ui.horizontal(|ui| {
-            ui.label("Server Proxy (Worker):");
+            ui.label("Server Proxy:");
             ui.add(
                 egui::TextEdit::singleline(&mut state.config.service_base_url)
-                    .hint_text("https://dping-proxy.xxx.workers.dev")
+                    .hint_text("https://dping-proxy.onrender.com")
                     .desired_width(320.0),
             );
         });
@@ -372,8 +479,7 @@ pub(crate) fn render_developer_page(ui: &mut egui::Ui, state: &mut DpingUiState)
         });
     });
     let can_send_ticket = ticket_opt.is_some()
-        && (!state.config.service_base_url.trim().is_empty()
-            || !state.config.admin_log.endpoint_url.trim().is_empty());
+        && (!effective_proxy.is_empty() || !state.config.admin_log.endpoint_url.trim().is_empty());
     ui.horizontal(|ui| {
         if ui
             .add_enabled(can_send_ticket, egui::Button::new("Kirim Tiket Sekarang"))

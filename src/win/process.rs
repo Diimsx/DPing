@@ -569,6 +569,80 @@ pub fn detect_running_gui_apps() -> Vec<DetectedGuiApp> {
     filter_detected_app_candidates(ctx.out, std::process::id())
 }
 
+/// Opens a native Windows File Explorer dialog to pick an executable (`*.exe`) and returns its basename.
+pub fn pick_exe_file_dialog() -> Option<String> {
+    use windows::Win32::UI::Controls::Dialogs::{
+        GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    };
+    use windows::core::{PCWSTR, PWSTR};
+
+    // Double-null-terminated Win32 filter string.
+    let filter: Vec<u16> = "Aplikasi (*.exe)\0*.exe\0Semua File (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let title: Vec<u16> = "Pilih Aplikasi (.exe)\0".encode_utf16().collect();
+    let mut file_buf = vec![0u16; 1024];
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: PWSTR(file_buf.as_mut_ptr()),
+        nMaxFile: file_buf.len() as u32,
+        lpstrTitle: PCWSTR(title.as_ptr()),
+        Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        ..Default::default()
+    };
+
+    // SAFETY: `ofn`, `filter`, `title`, and `file_buf` stay valid throughout the modal call.
+    if unsafe { GetOpenFileNameW(&mut ofn) }.as_bool() {
+        let len = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
+        let full = String::from_utf16_lossy(&file_buf[..len]);
+        let name = exe_basename(&full).trim().to_string();
+        if !name.is_empty() {
+            return Some(name);
+        }
+    }
+    None
+}
+
+/// Opens a native Windows Save File dialog for exporting DPing session logs as `.json`.
+pub fn pick_save_json_dialog(default_name: &str) -> Option<std::path::PathBuf> {
+    use windows::Win32::UI::Controls::Dialogs::{
+        GetSaveFileNameW, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    };
+    use windows::core::{PCWSTR, PWSTR};
+
+    let filter: Vec<u16> = "File JSON (*.json)\0*.json\0Semua File (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let title: Vec<u16> = "Simpan Export Log DPing (JSON)\0".encode_utf16().collect();
+    let def_ext: Vec<u16> = "json\0".encode_utf16().collect();
+    let mut file_buf = vec![0u16; 1024];
+    for (dst, src) in file_buf.iter_mut().zip(default_name.encode_utf16()) {
+        *dst = src;
+    }
+
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: PWSTR(file_buf.as_mut_ptr()),
+        nMaxFile: file_buf.len() as u32,
+        lpstrTitle: PCWSTR(title.as_ptr()),
+        lpstrDefExt: PCWSTR(def_ext.as_ptr()),
+        Flags: OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        ..Default::default()
+    };
+
+    // SAFETY: All pointers in `ofn` remain valid throughout `GetSaveFileNameW`.
+    if unsafe { GetSaveFileNameW(&mut ofn) }.as_bool() {
+        let len = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
+        let full = String::from_utf16_lossy(&file_buf[..len]);
+        if !full.trim().is_empty() {
+            return Some(std::path::PathBuf::from(full));
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

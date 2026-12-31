@@ -48,8 +48,18 @@ pub struct AdminLogConfig {
 }
 
 pub const DEFAULT_GITHUB_RELEASE_REPO: &str = "Diimsx/DPing";
-/// Optional default Cloudflare Worker proxy URL compiled in (no secrets are ever embedded).
-pub const DEFAULT_SERVICE_BASE_URL: &str = "";
+/// Default hosted proxy URL (no secrets embedded; users can override in settings).
+pub const DEFAULT_SERVICE_BASE_URL: &str = "https://dping-proxy.onrender.com";
+
+/// Returns the user-configured proxy URL when non-empty, or falls back to `DEFAULT_SERVICE_BASE_URL`.
+pub fn resolve_service_base_url(configured: &str) -> &str {
+    let trimmed = configured.trim();
+    if trimmed.is_empty() {
+        option_env!("DPING_SERVICE_URL").unwrap_or(DEFAULT_SERVICE_BASE_URL)
+    } else {
+        trimmed
+    }
+}
 
 fn default_true() -> bool {
     true
@@ -320,5 +330,13 @@ mod tests {
 
         let cfg = AppConfig::default();
         assert_eq!(cfg.github_release_repo, "Diimsx/DPing");
+        assert_eq!(
+            resolve_service_base_url(""),
+            "https://dping-proxy.onrender.com"
+        );
+        assert_eq!(
+            resolve_service_base_url("https://custom.example.com"),
+            "https://custom.example.com"
+        );
     }
 }

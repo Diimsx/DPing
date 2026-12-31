@@ -20,9 +20,11 @@ use windows::core::PCWSTR;
 
 use crate::config::AppConfig;
 use crate::engine::{EngineMode, EngineStatusSnapshot};
-use crate::integrations::{ChatTurn, ReleaseInfo, check_latest_release};
+use crate::integrations::{
+    ChatTurn, ReleaseInfo, check_latest_release, download_and_verify_release_asset,
+};
 use crate::ipc::{DPING_PIPE_NAME, IpcRequest, IpcResponse, send_pipe_request};
-use crate::storage::DataPaths;
+use crate::storage::{DataPaths, is_under_program_files};
 use crate::tray::{is_daemon_running, load_or_default_config, save_config_atomic, tray_tooltip};
 use crate::win::adapter::{
     DEFAULT_DNS_CANDIDATES, WarpState, detect_default_gateway_ipv4, detect_warp_status,
@@ -205,6 +207,7 @@ enum BgResult {
     TicketSubmitted(Result<(), String>),
     Autostart(Result<bool, String>),
     ReleaseCheck(Result<Option<ReleaseInfo>, String>),
+    UpdateDownloaded(Result<(std::path::PathBuf, bool), String>),
     ElevateResult(Result<(), String>),
     DnsBenchResult(Vec<(String, Option<f32>)>),
     BufferbloatIdle(Option<f32>),
@@ -241,6 +244,7 @@ pub(crate) struct DpingUiState {
     pub latest_release: Option<ReleaseInfo>,
     pub release_status: Option<String>,
     pub checking_release: bool,
+    pub installing_update: bool,
     pub plot_reset_pending: bool,
     pub plot_had_data: bool,
     pub plot_session_id: Option<String>,
@@ -303,6 +307,7 @@ impl DpingUiApp {
                 latest_release: None,
                 release_status: None,
                 checking_release: false,
+                installing_update: false,
                 plot_reset_pending: false,
                 plot_had_data: false,
                 plot_session_id: None,
@@ -498,6 +503,21 @@ impl DpingUiApp {
                 BgResult::ReleaseCheck(Err(err)) => {
                     self.state.checking_release = false;
                     self.state.release_status = Some(format!("Gagal cek rilis: {err}"));
+                }
+                BgResult::UpdateDownloaded(Ok((path, is_installer))) => {
+                    self.state.installing_update = false;
+                    match apply_downloaded_update(&path, is_installer) {
+                        Ok(()) => std::process::exit(0),
+                        Err(err) => {
+                            self.state.release_status = Some(format!("Gagal memasang update: {err}"));
+                            self.state.toast = Some((err, true));
+                        }
+                    }
+                }
+                BgResult::UpdateDownloaded(Err(err)) => {
+                    self.state.installing_update = false;
+                    self.state.release_status = Some(format!("Gagal mengunduh update: {err}"));
+                    self.state.toast = Some((err, true));
                 }
                 BgResult::ElevateResult(Ok(())) => {
                     self.state.toast = Some((
@@ -714,6 +734,35 @@ impl DpingUiApp {
         thread::spawn(move || {
             let state = detect_warp_status();
             let _ = tx.send(BgResult::WarpStatus(state));
+        });
+    }
+
+    fn trigger_install_update(&mut self) {
+        if self.state.installing_update {
+            return;
+        }
+        let Some(rel) = self.state.latest_release.clone() else {
+            return;
+        };
+        let prefer_installer = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+            .is_some_and(|dir| {
+                let pf = std::env::var_os("ProgramFiles").map(std::path::PathBuf::from);
+                let pf86 = std::env::var_os("ProgramFiles(x86)").map(std::path::PathBuf::from);
+                is_under_program_files(&dir, pf.as_deref(), pf86.as_deref())
+            });
+        let dest_dir = self.state.data_paths.base_dir.join("updates");
+        self.state.installing_update = true;
+        self.state.release_status = Some(format!(
+            "Mengunduh & memverifikasi SHA-256 DPing v{}...",
+            rel.version
+        ));
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let res = download_and_verify_release_asset(&rel, prefer_installer, &dest_dir)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(BgResult::UpdateDownloaded(res));
         });
     }
 
@@ -1173,11 +1222,18 @@ impl DpingUiApp {
                 settings::SettingsAction::CheckRelease => {
                     self.trigger_release_check();
                 }
+                settings::SettingsAction::InstallUpdate => {
+                    self.trigger_install_update();
+                }
                 settings::SettingsAction::ConsultAi => {
                     self.send_ai_consult();
                 }
                 settings::SettingsAction::OpenDeveloper => {
                     self.page = SettingsPage::Developer;
+                }
+                settings::SettingsAction::AnalyzeLogsWithAi(prompt) => {
+                    self.page = SettingsPage::Assistant;
+                    self.send_chat_message(prompt);
                 }
             },
             SettingsPage::Developer => {
@@ -1195,16 +1251,77 @@ impl DpingUiApp {
                     settings::SettingsAction::CheckRelease => {
                         self.trigger_release_check();
                     }
+                    settings::SettingsAction::InstallUpdate => {
+                        self.trigger_install_update();
+                    }
                     settings::SettingsAction::ConsultAi => {
                         self.send_ai_consult();
                     }
                     settings::SettingsAction::OpenDeveloper => {
                         self.page = SettingsPage::Developer;
                     }
+                    settings::SettingsAction::AnalyzeLogsWithAi(prompt) => {
+                        self.page = SettingsPage::Assistant;
+                        self.send_chat_message(prompt);
+                    }
                 }
             }
         }
     }
+}
+
+/// Gracefully stops the daemon and applies a SHA-256 verified update binary or installer.
+fn apply_downloaded_update(new_path: &std::path::Path, is_installer: bool) -> Result<(), String> {
+    let _ = send_pipe_request(DPING_PIPE_NAME, &IpcRequest::ShutdownDaemon);
+    thread::sleep(Duration::from_millis(600));
+
+    if is_installer {
+        let p_str = new_path
+            .to_str()
+            .ok_or_else(|| "path installer bukan UTF-8 valid".to_string())?;
+        let verb = to_wide_null("open");
+        let file = to_wide_null(p_str);
+        let res = unsafe {
+            ShellExecuteW(
+                None,
+                PCWSTR(verb.as_ptr()),
+                PCWSTR(file.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if (res.0 as isize) <= 32 {
+            return Err("Gagal membuka installer pembaruan.".to_string());
+        }
+        return Ok(());
+    }
+
+    let current_exe =
+        std::env::current_exe().map_err(|e| format!("gagal membaca lokasi dping.exe: {e}"))?;
+    let script_path = new_path.with_file_name("_dping_apply_update.cmd");
+    let new_s = new_path.to_string_lossy();
+    let cur_s = current_exe.to_string_lossy();
+    let script = format!(
+        "@echo off\r\n\
+         ping 127.0.0.1 -n 3 >nul\r\n\
+         for /L %%i in (1,1,15) do (\r\n\
+           copy /Y \"{new_s}\" \"{cur_s}\" >nul 2>&1 && goto done\r\n\
+           ping 127.0.0.1 -n 2 >nul\r\n\
+         )\r\n\
+         :done\r\n\
+         del /Q \"{new_s}\" >nul 2>&1\r\n\
+         start \"\" \"{cur_s}\" --ui\r\n\
+         del /Q \"%~f0\" >nul 2>&1\r\n"
+    );
+    std::fs::write(&script_path, script)
+        .map_err(|e| format!("gagal membuat skrip pembaruan: {e}"))?;
+    Command::new("cmd.exe")
+        .args(["/C", &script_path.to_string_lossy()])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|e| format!("gagal menjalankan skrip pembaruan: {e}"))?;
+    Ok(())
 }
 
 /// Opens the lazy-spawned `eframe` diagnostics & settings window, auto-starting the tray daemon

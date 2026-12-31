@@ -20,7 +20,7 @@ const STARTER_PROMPTS: &[&str] = &[
 pub(crate) fn render(ui: &mut egui::Ui, state: &mut DpingUiState) -> AssistantAction {
     let mut action = AssistantAction::None;
 
-    let has_proxy = !state.config.service_base_url.trim().is_empty();
+    let has_proxy = !crate::config::resolve_service_base_url(&state.config.service_base_url).is_empty();
     let has_own_key = state.config.ai.enabled && state.config.ai.encrypted_api_key_b64.is_some();
 
     ui.horizontal(|ui| {

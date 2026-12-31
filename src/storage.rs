@@ -249,6 +249,147 @@ pub fn append_rotating_jsonl(
     Ok(())
 }
 
+/// Compact summary of one persisted session log entry for UI display and AI context.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionLogSummary {
+    pub game_name: String,
+    pub started_at_epoch_s: u64,
+    pub sample_count: usize,
+    pub max_gateway_ms: Option<f32>,
+    pub max_anchor_ms: Option<f32>,
+    pub external_fault: bool,
+    pub diagnosis_summary: String,
+}
+
+fn collect_session_log_files(logs_dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(logs_dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok().map(|x| x.path()))
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("sessions") && n.ends_with(".jsonl"))
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+/// Loads up to `limit` newest sanitized session summaries from `logs_dir`.
+pub fn load_recent_session_summaries(logs_dir: &Path, limit: usize) -> Vec<SessionLogSummary> {
+    let mut out = Vec::new();
+    for path in collect_session_log_files(logs_dir) {
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+                continue;
+            };
+            let timeline = v.get("timeline").and_then(|t| t.as_array());
+            let sample_count = timeline.map_or(0, Vec::len);
+            let max_gw = timeline.and_then(|arr| {
+                arr.iter()
+                    .filter_map(|p| p.get("gateway_rtt_ms").and_then(|x| x.as_f64()))
+                    .map(|x| x as f32)
+                    .reduce(f32::max)
+            });
+            let max_an = timeline.and_then(|arr| {
+                arr.iter()
+                    .filter_map(|p| p.get("anchor_rtt_ms").and_then(|x| x.as_f64()))
+                    .map(|x| x as f32)
+                    .reduce(f32::max)
+            });
+            out.push(SessionLogSummary {
+                game_name: v
+                    .get("game_name")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("Tidak diketahui")
+                    .to_string(),
+                started_at_epoch_s: v
+                    .get("started_at_epoch_s")
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(0),
+                sample_count,
+                max_gateway_ms: max_gw,
+                max_anchor_ms: max_an,
+                external_fault: v
+                    .get("external_fault_detected")
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(false),
+                diagnosis_summary: v
+                    .get("latest_bundle")
+                    .and_then(|b| b.get("diagnosis_summary"))
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("-")
+                    .to_string(),
+            });
+        }
+    }
+    out.sort_by_key(|s| std::cmp::Reverse(s.started_at_epoch_s));
+    out.truncate(limit);
+    out
+}
+
+/// Formats recent session logs into a compact plain-text digest suitable for AI analysis.
+pub fn format_session_logs_for_ai(logs_dir: &Path, limit: usize) -> String {
+    let items = load_recent_session_summaries(logs_dir, limit);
+    if items.is_empty() {
+        return String::new();
+    }
+    let mut text = String::from("Riwayat sesi tersimpan (terbaru):\n");
+    for s in items {
+        let gw = s
+            .max_gateway_ms
+            .map(|v| format!("{v:.0} ms"))
+            .unwrap_or_else(|| "-".to_string());
+        let an = s
+            .max_anchor_ms
+            .map(|v| format!("{v:.0} ms"))
+            .unwrap_or_else(|| "-".to_string());
+        text.push_str(&format!(
+            "- {} | {} sampel | Router max: {} | Server max: {} | ISP shift: {} | {}\n",
+            s.game_name,
+            s.sample_count,
+            gw,
+            an,
+            if s.external_fault { "ya" } else { "tidak" },
+            s.diagnosis_summary
+        ));
+    }
+    text
+}
+
+/// Exports all valid JSONL session log records in `logs_dir` into a single pretty JSON array file.
+pub fn export_session_logs_json(logs_dir: &Path, dest: &Path) -> io::Result<usize> {
+    let mut records: Vec<serde_json::Value> = Vec::new();
+    for path in collect_session_log_files(logs_dir) {
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                records.push(v);
+            }
+        }
+    }
+    let count = records.len();
+    let bytes = serde_json::to_vec_pretty(&records)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    write_atomic(dest, &bytes)?;
+    Ok(count)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -358,5 +499,32 @@ mod tests {
             Some(local),
         );
         assert_eq!(paths.base_dir, local.join("DPing"));
+    }
+
+    #[test]
+    fn test_session_log_summaries_and_export_json() {
+        let root = make_temp_test_dir("export_logs");
+        let logs_dir = root.join("logs");
+        let entry = r#"{"game_name":"Valorant","started_at_epoch_s":100,"external_fault_detected":true,"timeline":[{"gateway_rtt_ms":42.0,"anchor_rtt_ms":120.0}],"latest_bundle":{"diagnosis_summary":"Router spike"}}"#;
+        append_rotating_jsonl(&logs_dir, "sessions", entry, 10_000, 3).unwrap();
+
+        let summaries = load_recent_session_summaries(&logs_dir, 5);
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].game_name, "Valorant");
+        assert_eq!(summaries[0].max_gateway_ms, Some(42.0));
+        assert_eq!(summaries[0].max_anchor_ms, Some(120.0));
+        assert!(summaries[0].external_fault);
+
+        let ai_digest = format_session_logs_for_ai(&logs_dir, 5);
+        assert!(ai_digest.contains("Valorant") && ai_digest.contains("Router spike"));
+
+        let out_file = root.join("export.json");
+        let count = export_session_logs_json(&logs_dir, &out_file).unwrap();
+        assert_eq!(count, 1);
+        let parsed: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&out_file).unwrap()).unwrap();
+        assert_eq!(parsed.as_array().unwrap().len(), 1);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

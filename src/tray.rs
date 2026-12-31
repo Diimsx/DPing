@@ -32,14 +32,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_OVERLAPPEDWINDOW,
 };
 
-use crate::config::AppConfig;
+use crate::config::{AppConfig, resolve_service_base_url};
 use crate::engine::{DpingEngine, EngineMode, EngineStatusSnapshot, TrayIndicator};
 use crate::integrations::{
     consult_ai_readonly_with_pii, consult_proxy_chat, format_copyable_ai_prompt,
     submit_admin_ticket, submit_proxy_report,
 };
 use crate::ipc::{DPING_PIPE_NAME, IpcRequest, IpcResponse, start_pipe_server};
-use crate::storage::{DataPaths, write_atomic};
+use crate::storage::{DataPaths, format_session_logs_for_ai, write_atomic};
 use crate::win::adapter::collect_local_pii_context;
 use crate::win::{
     OwnedHandle, PrivilegeManager, WinAdapterAuditor, WinEtwTrafficSource, WinNetworkProber,
@@ -367,6 +367,8 @@ pub fn run_tray_daemon(data_paths: DataPaths) -> Result<(), Box<dyn Error>> {
     // Spawn engine worker thread (zero GUI/GPU overhead).
     let engine_cfg = initial_cfg;
     let engine_paths = data_paths.clone();
+    let engine_logs_dir = data_paths.logs_dir.clone();
+    let ipc_logs_dir = data_paths.logs_dir.clone();
     let engine_status_out = Arc::clone(&shared_status);
     let engine_pending_cfg = Arc::clone(&pending_cfg);
     let engine_shared_cfg = Arc::clone(&shared_cfg);
@@ -391,6 +393,7 @@ pub fn run_tray_daemon(data_paths: DataPaths) -> Result<(), Box<dyn Error>> {
             }
 
             let mut idle_ticks = 0u32;
+            let _ = &engine_logs_dir;
             let mut last_auto_reported_sig: Option<String> = None;
             while !engine_shutdown.load(Ordering::SeqCst) && !SESSION_ENDING.load(Ordering::SeqCst) {
                 if let Ok(mut slot) = engine_pending_cfg.lock() {
@@ -414,7 +417,8 @@ pub fn run_tray_daemon(data_paths: DataPaths) -> Result<(), Box<dyn Error>> {
                         let cfg_snap = engine_shared_cfg.lock().ok().map(|c| c.clone());
                         if let Some(c) = cfg_snap {
                             if c.admin_log.opt_in_auto_send {
-                                let proxy_url = c.service_base_url.trim().to_string();
+                                let proxy_url =
+                                    resolve_service_base_url(&c.service_base_url).to_string();
                                 let legacy_url = c.admin_log.endpoint_url.trim().to_string();
                                 if !proxy_url.is_empty() || !legacy_url.is_empty() {
                                     last_auto_reported_sig = Some(ticket.issue_signature.clone());
@@ -506,7 +510,7 @@ pub fn run_tray_daemon(data_paths: DataPaths) -> Result<(), Box<dyn Error>> {
                 .lock()
                 .map(|c| {
                     (
-                        c.service_base_url.trim().to_string(),
+                        resolve_service_base_url(&c.service_base_url).to_string(),
                         c.admin_log.endpoint_url.trim().to_string(),
                     )
                 })
@@ -544,13 +548,21 @@ pub fn run_tray_daemon(data_paths: DataPaths) -> Result<(), Box<dyn Error>> {
                 .lock()
                 .ok()
                 .and_then(|s| s.latest_report.as_ref().and_then(|r| r.latest_bundle.clone()));
+            let log_digest = format_session_logs_for_ai(&ipc_logs_dir, 5);
+            let enriched_bundle = if !log_digest.is_empty() {
+                let mut b = bundle.unwrap_or_default();
+                b.sanitized_logs.push(log_digest);
+                Some(b)
+            } else {
+                bundle
+            };
             let live_pii = collect_local_pii_context();
 
-            let proxy_url = cfg_snap.service_base_url.trim();
+            let proxy_url = resolve_service_base_url(&cfg_snap.service_base_url);
             if !proxy_url.is_empty() {
                 return match consult_proxy_chat(
                     proxy_url,
-                    bundle.as_ref(),
+                    enriched_bundle.as_ref(),
                     &history,
                     &message,
                     &live_pii,
@@ -563,7 +575,7 @@ pub fn run_tray_daemon(data_paths: DataPaths) -> Result<(), Box<dyn Error>> {
             if cfg_snap.ai.enabled {
                 if let Some(enc_key) = cfg_snap.ai.encrypted_api_key_b64.as_deref() {
                     if let Ok(api_key) = WinPrivilegeManager.dpapi_decrypt(enc_key) {
-                        let safe_bundle = bundle.unwrap_or_default();
+                        let safe_bundle = enriched_bundle.unwrap_or_default();
                         return match consult_ai_readonly_with_pii(
                             &cfg_snap.ai,
                             &api_key,
