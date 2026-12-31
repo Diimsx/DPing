@@ -1,73 +1,73 @@
-# DPing
+# ⚡ DPing
 
-**Pendamping latensi game Windows yang ringan, aman untuk anti-cheat, dan tanpa driver kernel.**
+[![Release](https://img.shields.io/github/v/release/Diimsx/DPing?style=flat-square&color=4c8bf5)](https://github.com/Diimsx/DPing/releases/latest)
+[![Release Build](https://img.shields.io/github/actions/workflow/status/Diimsx/DPing/release.yml?style=flat-square&label=build)](https://github.com/Diimsx/DPing/actions/workflows/release.yml)
+[![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078d4?style=flat-square)](https://github.com/Diimsx/DPing/releases/latest)
+[![License](https://img.shields.io/badge/license-MIT-22c55e?style=flat-square)](LICENSE)
 
-DPing membantu pemain game di Windows 10/11 (x64) mengetahui secara jujur sumber lag atau ping spike (*PC lokal vs Wi-Fi/router vs jalur ISP*), meredam gangguan latar yang aman, dan mengembalikan semua perubahan sistem secara otomatis setelah pertandingan selesai.
+> *Tahu persis kenapa ping game kamu spike — tanpa driver kernel, tanpa ribet, dan aman untuk anti-cheat.*
 
----
+## 🌟 Highlights
 
-## Unduh
+- **Diagnosis jujur dalam sekali lihat** — membedakan gangguan dari **PC lokal**, **Wi-Fi/router**, atau **jalur ISP** lewat diagram sederhana `PC Lokal → Router / Wi-Fi → Server Game`.
+- **1-klik Matikan & Nyalakan Kembali VPN/Tunnel** — mendeteksi Radmin VPN, Hamachi, ZeroTier, Netbird, WARP, WireGuard, OpenVPN, dan layanan tunnel lainnya lalu menjedanya sementara selama bermain.
+- **Jeda otomatis scan latar Wi-Fi** — mematikan sementara *WLAN AutoConfig* saat game aktif untuk mengurangi lonjakan berkala dan memulihkannya otomatis saat selesai.
+- **Uji Bufferbloat, DNS & Status WARP** — cek apakah lonjakan ping muncul saat jaringan sibuk, bandingkan DNS tercepat, dan pantau status Cloudflare WARP secara *read-only*.
+- **22 Game Populer Siap Pakai** — cukup centang Valorant, CS2, Dota 2, LoL, Apex, Fortnite, PUBG, Roblox, Minecraft, Genshin, dan lainnya tanpa mengetik nama `.exe`.
+- **Aman untuk Anti-Cheat & Otomatis Pulih** — 100% Rust murni tanpa `WinDivert`/driver kernel, tidak menyentuh file game atau anti-cheat (`vgc`/`vgk`), dan setiap perubahan tercatat aman di `snapshot.json`.
 
-Pilih salah satu file di halaman **[GitHub Releases](https://github.com/Diimsx/DPing/releases/latest)**:
+## ℹ️ Overview
 
-| File | Cocok untuk |
-|---|---|
-| `DPing-vX.Y.Z-x64.msi` | **Rekomendasi** — installer Windows resmi dengan shortcut Start Menu & hapus mudah lewat *Installed Apps*. |
-| `dping-vX.Y.Z-windows-x64-portable.exe` | Tanpa instalasi — simpan di folder mana saja (data tersimpan di subfolder `data\`). |
-| `SHA256SUMS.txt` | Verifikasi integritas file unduhan. |
+**DPing** adalah pendamping latensi ringan untuk gamer Windows yang lelah menebak-nebak penyebab *ping spike*, *jitter*, atau *packet loss*. Banyak aplikasi "ping booster" menawarkan janji instan lewat driver atau proxy berbayar; DPing mengambil pendekatan berbeda: memeriksa koneksi Anda secara transparan, meredam gangguan latar yang memang bisa dikendalikan dari PC Anda, dan mengembalikan semua setelan seperti semula saat pertandingan selesai.
 
-> **Catatan Windows SmartScreen:** DPing adalah proyek open-source tanpa sertifikat *code-signing* berbayar. Saat pertama kali menjalankan installer atau `.exe`, Windows mungkin menampilkan peringatan *"Windows protected your PC"*. Jika file berasal dari halaman Releases resmi repositori ini, klik **More info → Run anyway**.
+DPing **tidak** menyediakan server proxy VPN, **tidak** menyuntikkan DLL ke game, dan **tidak** mengklaim bisa memperbaiki jalur fisik ISP dari sisi software. Jika masalahnya ternyata berasal dari *bufferbloat* router atau rute ISP, DPing langsung mengatakannya dengan jelas beserta langkah terbaik yang bisa Anda lakukan.
 
----
+Saat jendela UI ditutup, DPing tetap menjaga dari *system tray* dengan penggunaan resource sangat kecil dan berhenti memakai GPU sepenuhnya.
 
-## Fitur Utama
+### ✍️ Author
 
-- **Beranda Ramah Awam:** status koneksi lugas (`Siaga`, `Stabil`, `Diredam`, `Perlu Tindakan`), diagram alur **PC Lokal → Router / Wi-Fi → Server Game**, metrik `Ping`, `Jitter`, `Packet Loss`, serta ringkasan persentil `p50 / p95 / p99`.
-- **Aman untuk Anti-Cheat & Tanpa Driver Kernel:** ditulis 100% dalam Rust murni tanpa `WinDivert`, tanpa injeksi DLL, dan tidak pernah membuka handle ke proses game atau anti-cheat (`vgc`/`vgk`, Riot Client, launcher game aktif, maupun `strict_safelist`).
-- **Jeda Sementara Scan Wi-Fi & 1-Klik VPN/Tunnel:**
-  - Menjeda sementara *background scan* Wi-Fi (WLAN AutoConfig) saat game aktif dan memulihkannya otomatis saat keluar/terputus.
-  - Mendeteksi VPN, tunnel, atau relay virtual (Hamachi, Radmin VPN, ZeroTier, Netbird, WARP, WireGuard, OpenVPN, dan lainnya) serta menyediakan tombol **Matikan Semua VPN/Tunnel** & **Nyalakan Kembali VPN/Tunnel** dengan cadangan atomik di `snapshot.json`.
-- **Cek Koneksi (Read-Only):**
-  - **Uji Bufferbloat** (*user-guided*: bandingkan ping santai vs saat Anda membuka unduhan/speedtest).
-  - **Benchmark DNS Lokal** (`1.1.1.1`, `1.0.0.1`, `9.9.9.9`, `8.8.8.8`, `8.8.4.4`, OpenDNS).
-  - **Status Cloudflare WARP** (read-only lewat `warp-cli` bila terpasang).
-  - Panduan jujur tentang apa yang bisa dan tidak bisa diperbaiki aplikasi.
-- **Katalog 22 Game Populer:** centang Valorant, CS2, Dota 2, LoL, Apex, Fortnite, PUBG, OW2, Rust, Rocket League, R6 Siege, DBD, Hunt, Genshin, Roblox, Minecraft, dan lainnya tanpa mengetik `.exe`.
-- **Crash-Safe Rollback:** setiap perubahan sistem dicatat secara atomik ke `snapshot.json` dan dipulihkan saat DPing ditutup atau ketika dibuka ulang setelah crash.
-- **Privasi Terjaga:** paket diagnosa untuk salin/konsultasi AI menyamarkan IP publik, IPv6, MAC/BSSID, hostname, username/path lokal, dan SSID sebelum keluar dari PC Anda.
+Dibuat oleh **[Diimsx](https://github.com/Diimsx)** sebagai proyek open-source di bawah lisensi [MIT](LICENSE).
 
----
+## 🚀 Usage
 
-## Apa yang Tidak Dilakukan DPing
+1. Buka **DPing** dari Start Menu (atau jalankan `dping.exe --ui`).
+2. Jika muncul pita **Mode Terbatas**, klik **Aktifkan Mode Penuh (1x UAC)** agar DPing bisa memeriksa trafik per aplikasi, menjeda scan Wi-Fi, dan mematikan sementara layanan VPN/tunnel.
+3. Buka tab **Game & Aplikasi**, centang game yang Anda mainkan, lalu klik **Simpan Pengaturan**.
+4. Main seperti biasa — tutup jendela kapan saja, DPing otomatis memantau dari *system tray* dan memulihkan semua setelan begitu Anda selesai.
 
-- Tidak mengklaim bisa mempercepat jalur fisik ISP atau menggantikan router dengan SQM/CAKE bila masalahnya adalah *bufferbloat* rumah.
-- Tidak menyediakan proxy/tunnel VPN berbayar atau mencegat paket game.
-- Tidak mengubah status Cloudflare WARP atau menjalankan uji unduhan yang menyedot kuota tanpa izin.
+Untuk pemeriksaan cepat sebelum bermain, buka tab **Cek Koneksi** untuk menjalankan **Uji Bufferbloat**, **Uji DNS**, atau **Cek Status WARP**.
 
----
+## ⬇️ Installation
 
-## Cara Pakai Singkat
+**Kebutuhan minimum:** Windows 10 atau Windows 11 (64-bit).
 
-1. Jalankan **DPing** dari Start Menu (setelah install `.msi`) atau jalankan `dping.exe --ui`.
-2. Jika muncul pita **Mode Terbatas**, klik **Aktifkan Mode Penuh (1x UAC)** bila ingin mengaktifkan atribusi trafik per aplikasi (ETW), jeda scan Wi-Fi, dan penghentian layanan VPN/tunnel.
-3. Centang game Anda di tab **Game & Aplikasi** lalu klik **Simpan Pengaturan**.
-4. Tutup jendela kapan saja — layanan tray tetap berjalan hening dengan penggunaan resource minimal dan berhenti menggunakan GPU.
+1. Unduh rilis terbaru di halaman **[GitHub Releases](https://github.com/Diimsx/DPing/releases/latest)**:
+   - **`DPing-vX.Y.Z-x64.msi`** *(disarankan)* — installer Windows resmi dengan shortcut Start Menu dan hapus mudah lewat *Installed Apps*.
+   - **`dping-vX.Y.Z-windows-x64-portable.exe`** — versi portabel tanpa instalasi (data tersimpan di subfolder `data\`).
+   - **`SHA256SUMS.txt`** — daftar checksum SHA-256 jika Anda ingin memverifikasi integritas file.
+2. Jalankan installer `.msi` seperti aplikasi Windows biasa, lalu buka **DPing** dari Start Menu.
 
----
+> **Catatan Windows SmartScreen:** Karena proyek open-source ini belum memakai sertifikat *code-signing* berbayar, Windows mungkin menampilkan peringatan *"Windows protected your PC"* pada pemakaian pertama. Selama file diunduh langsung dari halaman Releases resmi repositori ini, klik **More info → Run anyway**.
 
-## Build dari Source
+## 💭 Feedback and Contributing
+
+Menemukan bug, ingin mengusulkan game baru untuk katalog bawaan, atau punya ide perbaikan?
+
+- Laporkan bug & usulan fitur lewat **[GitHub Issues](https://github.com/Diimsx/DPing/issues)**.
+- Pull Request sangat diterima — pastikan fitur tetap aman untuk anti-cheat, tanpa driver kernel, dan seluruh test lolos.
+
+<details>
+<summary>Build dari source (untuk developer)</summary>
 
 Membutuhkan **Rust 1.88+** (target `x86_64-pc-windows-msvc`), tanpa CMake/C toolchain:
 
 ```powershell
-cargo test
-cargo build --release
+git clone https://github.com/Diimsx/DPing.git
+cd DPing
+cargo test --locked
+cargo build --release --locked
 ```
 
 Hasil binary berada di `target\release\dping.exe`.
 
----
-
-## Lisensi
-
-Dirilis di bawah lisensi [MIT](LICENSE).
+</details>
