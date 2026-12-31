@@ -1,24 +1,29 @@
-# DPing Cloudflare Worker Proxy (100% Gratis)
+# DPing Proxy (100% Gratis — Render atau Cloudflare Worker)
 
-Proxy ringan ini menjaga **API key AI** dan **URL Discord Webhook** tetap aman di sisi server Cloudflare (bukan di dalam `dping.exe` atau GitHub publik). Paket gratis Cloudflare mencakup **100.000 request/hari** tanpa kartu kredit.
+Proxy ringan tanpa dependensi eksternal ini menjaga **API key AI** dan **URL Discord Webhook** tetap aman di sisi server (bukan di dalam `dping.exe` atau GitHub publik).
 
-## Cara Deploy (2 Menit)
+> **Catatan ISP Indonesia:** beberapa ISP (seperti XL Axiata) memblokir domain `*.workers.dev` via DNS. Karena itu, **Render** (`*.onrender.com`) lebih disarankan untuk pengguna Indonesia tanpa custom domain.
 
-### Lewat Dashboard Cloudflare (Paling Mudah)
-1. Buat akun gratis di https://dash.cloudflare.com → **Workers & Pages** → **Create Worker**.
-2. Beri nama misalnya `dping-proxy`, klik **Deploy**, lalu klik **Edit Code**.
-3. Salin seluruh isi [src/index.js](src/index.js) menggantikan kode default, lalu klik **Deploy**.
-4. Buka **Settings → Variables and Secrets** → tambahkan **Secret** (bukan plain text!):
-   - `GEMINI_API_KEY` *(gratis di https://aistudio.google.com/apikey)* **atau** `GROQ_API_KEY` *(gratis di https://console.groq.com/keys)*.
+## Opsi 1 (Disarankan): Deploy Gratis ke Render
+
+1. Buka https://dashboard.render.com → **New +** → **Web Service**.
+2. Pilih repositori GitHub **`Diimsx/DPing`**.
+3. Isi konfigurasi berikut:
+   - **Name:** `dping-proxy`
+   - **Root Directory:** `worker`
+   - **Runtime:** `Node`
+   - **Build Command:** *(kosongkan)*
+   - **Start Command:** `node server.js`
+   - **Instance Type:** `Free`
+4. Di bagian **Environment Variables**, tambahkan:
+   - `GROQ_API_KEY` *(gratis di https://console.groq.com/keys)* **atau** `GEMINI_API_KEY` *(gratis di https://aistudio.google.com/apikey)*.
    - `ADMIN_WEBHOOK_URL` *(URL Discord Webhook channel laporan Anda)*.
-5. Cek URL Worker Anda di browser: `https://dping-proxy.<subdomain>.workers.dev/health` — pastikan muncul `"ok": true`.
+   - *(Opsional)* `GROQ_MODEL` (default: `openai/gpt-oss-20b`) atau `GEMINI_MODEL` (default: `gemini-2.5-flash`).
+5. Klik **Create Web Service**, tunggu status **Live**, lalu cek `https://<nama-service>.onrender.com/health`.
 
-### Lewat CLI (Wrangler)
-```powershell
-cd worker
-npx wrangler deploy
-npx wrangler secret put GEMINI_API_KEY
-npx wrangler secret put ADMIN_WEBHOOK_URL
-```
+## Opsi 2: Deploy ke Cloudflare Worker (jika memakai Custom Domain)
 
-Setelah deploy selesai, cukup masukkan URL `https://dping-proxy.<subdomain>.workers.dev` ke `DEFAULT_SERVICE_BASE_URL` di `src/config.rs` (atau kirimkan URL-nya ke developer/agent). **Jangan pernah commit API key atau URL webhook ke GitHub.**
+1. Buka https://dash.cloudflare.com → **Workers & Pages** → **Create application** → **Start with Hello World!** (`dping-proxy`).
+2. Klik **Edit code**, tempel isi [src/index.js](src/index.js), lalu **Deploy**.
+3. Tambahkan **Secret** `GROQ_API_KEY` (atau `GEMINI_API_KEY`) dan `ADMIN_WEBHOOK_URL` di **Settings → Variables and Secrets**.
+4. Hubungkan **Custom Domain** di tab **Domains** bila ISP pengguna memblokir `*.workers.dev`.

@@ -56,8 +56,8 @@ function trimStr(val, maxLen) {
   return val.trim().slice(0, maxLen);
 }
 
-async function callGemini(apiKey, contextText, messages) {
-  const model = "gemini-2.5-flash";
+async function callGemini(apiKey, modelOverride, contextText, messages) {
+  const model = trimStr(modelOverride, 80) || "gemini-2.5-flash";
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
   const contents = [];
 
@@ -103,7 +103,8 @@ async function callGemini(apiKey, contextText, messages) {
   return { reply };
 }
 
-async function callGroq(apiKey, contextText, messages) {
+async function callGroq(apiKey, modelOverride, contextText, messages) {
+  const model = trimStr(modelOverride, 80) || "openai/gpt-oss-20b";
   const sys = contextText
     ? `${SYSTEM_INSTRUCTION}\n\nKonteks diagnosa tersanitasi:\n${contextText}`
     : SYSTEM_INSTRUCTION;
@@ -115,18 +116,23 @@ async function callGroq(apiKey, contextText, messages) {
     });
   }
 
+  const payload = {
+    model,
+    messages: chatMessages,
+    temperature: 0.3,
+    max_completion_tokens: 1200,
+  };
+  if (model.startsWith("openai/gpt-oss")) {
+    payload.reasoning_effort = "low";
+  }
+
   const resp = await fetch("https://api.groq.com/openai/v1/chat/completions", {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
       Authorization: `Bearer ${apiKey}`,
     },
-    body: JSON.stringify({
-      model: "llama-3.1-8b-instant",
-      messages: chatMessages,
-      temperature: 0.3,
-      max_tokens: 700,
-    }),
+    body: JSON.stringify(payload),
   });
 
   if (!resp.ok) {
@@ -162,9 +168,9 @@ async function handleChat(request, env, clientIp) {
 
   let result;
   if (env.GEMINI_API_KEY) {
-    result = await callGemini(env.GEMINI_API_KEY, contextText, messages);
+    result = await callGemini(env.GEMINI_API_KEY, env.GEMINI_MODEL, contextText, messages);
   } else if (env.GROQ_API_KEY) {
-    result = await callGroq(env.GROQ_API_KEY, contextText, messages);
+    result = await callGroq(env.GROQ_API_KEY, env.GROQ_MODEL, contextText, messages);
   } else {
     return jsonResponse({ error: "AI belum dikonfigurasi di server proxy." }, 503);
   }
