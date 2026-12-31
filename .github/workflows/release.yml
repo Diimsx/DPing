@@ -1,0 +1,122 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.2.0)"
+        required: true
+        default: "v0.2.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Resolve version
+        id: ver
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            "${{ inputs.tag }}"
+          } else {
+            "${{ github.ref_name }}"
+          }
+          $clean = $tag.TrimStart('v')
+          if ($clean -notmatch '^\d+\.\d+\.\d+') {
+            throw "Invalid semver tag: $tag"
+          }
+          $msiVer = ($clean -split '-')[0]
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "msi_version=$msiVer" >> $env:GITHUB_OUTPUT
+
+      - name: Run tests
+        run: cargo test --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Install WiX Toolset v5
+        shell: pwsh
+        run: dotnet tool install --global wix --version 5.*
+
+      - name: Build MSI installer and portable binary
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $tag = "${{ steps.ver.outputs.tag }}"
+          $msiVer = "${{ steps.ver.outputs.msi_version }}"
+          $msiOut = "dist/DPing-$tag-x64.msi"
+          $portableOut = "dist/dping-$tag-windows-x64-portable.exe"
+
+          wix build packaging/wix/dping.wxs `
+            -arch x64 `
+            -d "Version=$msiVer" `
+            -d "BinPath=target\release\dping.exe" `
+            -o $msiOut
+          if ($LASTEXITCODE -ne 0) {
+            throw "wix build failed with exit code $LASTEXITCODE"
+          }
+
+          Copy-Item -Path "target\release\dping.exe" -Destination $portableOut -Force
+
+          $hashes = @()
+          foreach ($file in @($msiOut, $portableOut)) {
+            $h = Get-FileHash -Path $file -Algorithm SHA256
+            $name = Split-Path -Path $file -Leaf
+            $hashes += "$($h.Hash.ToLowerInvariant())  $name"
+          }
+          $hashes | Out-File -FilePath "dist/SHA256SUMS.txt" -Encoding ascii
+
+          Get-ChildItem dist | Format-Table Name,Length -AutoSize
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: DPing ${{ steps.ver.outputs.tag }}
+          body: |
+            ## DPing ${{ steps.ver.outputs.tag }}
+
+            Pendamping latensi game Windows yang ringan, aman untuk anti-cheat, dan tanpa driver kernel.
+
+            ### Unduhan
+            - **`DPing-${{ steps.ver.outputs.tag }}-x64.msi`** (Rekomendasi): installer Windows dengan shortcut Start Menu & uninstall bersih.
+            - **`dping-${{ steps.ver.outputs.tag }}-windows-x64-portable.exe`**: versi portabel tanpa instalasi.
+            - **`SHA256SUMS.txt`**: checksum SHA-256 untuk verifikasi file.
+
+            ### Catatan SmartScreen
+            Build open-source ini belum ditandatangani sertifikat code-signing berbayar. Bila Windows menampilkan peringatan SmartScreen, pastikan file diunduh dari halaman Releases resmi `Diimsx/DPing`, lalu pilih **More info → Run anyway**.
+
+            ### Highlight Rilis
+            - Desain ulang total GUI ramah awam dengan sistem desain terpadu (4 tab: **Beranda**, **Cek Koneksi**, **Game & Aplikasi**, **Detail & Pengaturan**).
+            - Diagram jalur langsung **PC Lokal → Router / Wi-Fi → Server Game** & persentil latensi sesi (`p50 / p95 / p99`).
+            - **Uji Bufferbloat** aman (santai vs saat beban), **Benchmark DNS Lokal**, dan deteksi pasif **Cloudflare WARP** (read-only).
+            - Katalog bawaan **22 game populer** tanpa perlu mengetik nama `.exe`.
+            - Deteksi generik VPN/tunnel & tombol **1-klik Matikan / Nyalakan Kembali VPN/Tunnel** dengan rollback atomik `snapshot.json`.
+            - Jeda otomatis scan latar Wi-Fi (WLAN AutoConfig) saat game aktif dengan pemulihan otomatis.
+            - Penanganan data `%LOCALAPPDATA%\DPing` saat dipasang di `Program Files` serta auto-start daemon ketika membuka dari shortcut Start Menu.
+          files: |
+            dist/DPing-${{ steps.ver.outputs.tag }}-x64.msi
+            dist/dping-${{ steps.ver.outputs.tag }}-windows-x64-portable.exe
+            dist/SHA256SUMS.txt

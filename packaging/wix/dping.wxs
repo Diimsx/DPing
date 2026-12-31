@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package
+    Name="DPing"
+    Manufacturer="Diimsx"
+    Version="$(var.Version)"
+    UpgradeCode="7E19C4A2-8B4D-4F31-9C65-1B3A7D2E9F04"
+    Language="1033"
+    Scope="perMachine">
+
+    <SummaryInformation
+      Description="DPing — Pendamping Latensi Game untuk Windows"
+      Manufacturer="Diimsx" />
+
+    <MajorUpgrade
+      DowngradeErrorMessage="Versi DPing yang lebih baru sudah terpasang pada komputer ini." />
+
+    <MediaTemplate EmbedCab="yes" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="DPing">
+        <Component Id="MainExecutable" Guid="B8C4F10E-5A23-4D67-8F19-3E7C9A2B4D18">
+          <File Id="DPingExe" Source="$(var.BinPath)" KeyPath="yes" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ApplicationProgramsFolder" Name="DPing">
+        <Component Id="StartMenuShortcut" Guid="4A91D2F7-6C38-4B15-9E42-8F0A5C3D7B21">
+          <Shortcut
+            Id="DPingStartMenuShortcut"
+            Name="DPing"
+            Description="DPing — Pendamping Latensi Game"
+            Target="[INSTALLFOLDER]dping.exe"
+            Arguments="--ui"
+            WorkingDirectory="INSTALLFOLDER" />
+          <RemoveFolder Id="CleanUpShortCut" Directory="ApplicationProgramsFolder" On="uninstall" />
+          <RegistryValue
+            Root="HKCU"
+            Key="Software\Diimsx\DPing"
+            Name="installed"
+            Type="integer"
+            Value="1"
+            KeyPath="yes" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+
+    <Feature Id="MainFeature" Title="DPing" Level="1">
+      <ComponentRef Id="MainExecutable" />
+      <ComponentRef Id="StartMenuShortcut" />
+    </Feature>
+  </Package>
+</Wix>
