@@ -1,9 +1,15 @@
-# ⚡ DPing
+<p align="center">
+  <img src="assets/dping-256.png" width="96" height="96" alt="Logo DPing" />
+</p>
 
-[![Release](https://img.shields.io/github/v/release/Diimsx/DPing?style=flat-square&color=4c8bf5)](https://github.com/Diimsx/DPing/releases/latest)
-[![Release Build](https://img.shields.io/github/actions/workflow/status/Diimsx/DPing/release.yml?style=flat-square&label=build)](https://github.com/Diimsx/DPing/actions/workflows/release.yml)
-[![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078d4?style=flat-square)](https://github.com/Diimsx/DPing/releases/latest)
-[![License](https://img.shields.io/badge/license-MIT-22c55e?style=flat-square)](LICENSE)
+<h1 align="center">DPing</h1>
+
+<p align="center">
+  <a href="https://github.com/Diimsx/DPing/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/Diimsx/DPing?style=flat-square&color=5865f2"></a>
+  <a href="https://github.com/Diimsx/DPing/actions/workflows/release.yml"><img alt="Release Build" src="https://img.shields.io/github/actions/workflow/status/Diimsx/DPing/release.yml?style=flat-square&label=build"></a>
+  <a href="https://github.com/Diimsx/DPing/releases/latest"><img alt="Platform" src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078d4?style=flat-square"></a>
+  <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-MIT-23a55a?style=flat-square"></a>
+</p>
 
 > *Tahu persis kenapa ping game kamu terkena spike - tanpa driver kernel, tanpa ribet, dan aman untuk anti-cheat.*
 

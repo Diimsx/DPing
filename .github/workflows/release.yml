@@ -92,6 +92,7 @@ jobs:
             "/DBIN_PATH=$root\target\release\dping.exe" `
             "/DOUT_FILE=$root\$setupOut" `
             "/DLICENSE_PATH=$root\LICENSE" `
+            "/DICON_PATH=$root\assets\dping.ico" `
             "packaging/nsis/dping.nsi"
           if ($LASTEXITCODE -ne 0) {
             throw "makensis failed with exit code $LASTEXITCODE"

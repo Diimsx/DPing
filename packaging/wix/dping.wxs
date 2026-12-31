@@ -18,6 +18,9 @@
 
     <MediaTemplate EmbedCab="yes" />
 
+    <Icon Id="DPingIcon" SourceFile="assets\dping.ico" />
+    <Property Id="ARPPRODUCTICON" Value="DPingIcon" />
+
     <ui:WixUI Id="WixUI_InstallDir" InstallDirectory="INSTALLFOLDER" />
     <WixVariable Id="WixUILicenseRtf" Value="packaging\wix\license.rtf" />
 

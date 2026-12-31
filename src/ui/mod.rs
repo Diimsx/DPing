@@ -33,7 +33,8 @@ const STATUS_POLL_INTERVAL: Duration = Duration::from_millis(1200);
 const BUFFERBLOAT_TARGET_IP: &str = "1.1.1.1";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const SIDEBAR_WIDTH: f32 = 236.0;
-const CONTENT_MAX_WIDTH: f32 = 760.0;
+const CONTENT_MAX_WIDTH: f32 = 900.0;
+const LOGO_RGBA_64: &[u8] = include_bytes!("../../assets/dping-icon-64.rgba");
 
 /// Formatted Indonesian status badge copy for the dashboard header.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -211,6 +212,8 @@ pub(crate) struct DpingUiState {
     pub toast: Option<(String, bool)>,
     pub sidebar_search: String,
     pub show_manual_game_form: bool,
+    pub detected_apps: Vec<crate::win::process::DetectedGuiApp>,
+    pub selected_detected_idx: Option<usize>,
     pub ai_note_input: String,
     pub ai_reply: Option<String>,
     pub ai_loading: bool,
@@ -240,6 +243,7 @@ pub(crate) struct DpingUiState {
 struct DpingUiApp {
     page: SettingsPage,
     state: DpingUiState,
+    logo_texture: Option<egui::TextureHandle>,
     rx: Receiver<BgResult>,
     tx: mpsc::Sender<BgResult>,
     last_poll: Instant,
@@ -247,11 +251,18 @@ struct DpingUiApp {
 }
 
 impl DpingUiApp {
-    fn new(data_paths: DataPaths) -> Self {
+    fn new(ctx: &egui::Context, data_paths: DataPaths) -> Self {
+        let logo_img = egui::ColorImage::from_rgba_unmultiplied([64, 64], LOGO_RGBA_64);
+        let logo_texture = Some(ctx.load_texture(
+            "dping_brand_logo",
+            logo_img,
+            egui::TextureOptions::LINEAR,
+        ));
         let config = load_or_default_config(&data_paths.config_path);
         let (tx, rx) = mpsc::channel();
         let mut app = Self {
             page: SettingsPage::Home,
+            logo_texture,
             state: DpingUiState {
                 data_paths,
                 config,
@@ -260,6 +271,8 @@ impl DpingUiApp {
                 toast: None,
                 sidebar_search: String::new(),
                 show_manual_game_form: false,
+                detected_apps: Vec::new(),
+                selected_detected_idx: None,
                 ai_note_input: String::new(),
                 ai_reply: None,
                 ai_loading: false,
@@ -633,13 +646,21 @@ impl DpingUiApp {
     }
 
     fn render_sidebar(&mut self, ui: &mut egui::Ui) {
-        // App identity header (mirrors Discord profile header at top-left).
+        // App identity header (real DPing logo + mode/version).
         ui.horizontal(|ui| {
-            let (badge_rect, _) =
-                ui.allocate_exact_size(egui::vec2(34.0, 34.0), egui::Sense::hover());
-            let c = badge_rect.center();
-            ui.painter().circle_filled(c, 16.0, theme::ACCENT);
-            theme::paint_icon(ui.painter(), badge_rect, theme::IconKind::Pulse, egui::Color32::WHITE);
+            if let Some(tex) = &self.logo_texture {
+                ui.add(egui::Image::new(tex).fit_to_exact_size(egui::vec2(34.0, 34.0)));
+            } else {
+                let (badge_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(34.0, 34.0), egui::Sense::hover());
+                ui.painter().circle_filled(badge_rect.center(), 16.0, theme::ACCENT);
+                theme::paint_icon(
+                    ui.painter(),
+                    badge_rect,
+                    theme::IconKind::Pulse,
+                    egui::Color32::WHITE,
+                );
+            }
 
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 1.0;
@@ -894,131 +915,153 @@ impl eframe::App for DpingUiApp {
                 });
             });
 
-        // Main scrollable right content canvas.
+        // Main scrollable right content canvas: ScrollArea spans 100% width so the scrollbar
+        // stays pinned cleanly at the far right edge at every resolution!
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
                     .fill(theme::BG)
-                    .inner_margin(Margin::symmetric(theme::SP_XL as i8, theme::SP_XL as i8)),
+                    .inner_margin(Margin::ZERO),
             )
             .show(ui, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    let max_w = ui.available_width().min(CONTENT_MAX_WIDTH);
-                    ui.set_max_width(max_w);
-                    match self.page {
-                        SettingsPage::Home => match dashboard::render(ui, &mut self.state) {
-                            dashboard::DashboardAction::None => {}
-                            dashboard::DashboardAction::Elevate => self.trigger_elevate_handoff(),
-                            dashboard::DashboardAction::DisableVpns => {
-                                self.state.toast = Some((
-                                    "Mematikan layanan & menjeda proses VPN/tunnel...".to_string(),
-                                    false,
-                                ));
-                                self.send_vpn_command(IpcRequest::DisableDetectedVpns);
-                            }
-                            dashboard::DashboardAction::RestoreVpns => {
-                                self.state.toast = Some((
-                                    "Menyalakan kembali layanan & proses VPN/tunnel...".to_string(),
-                                    false,
-                                ));
-                                self.send_vpn_command(IpcRequest::RestoreDisabledVpns);
-                            }
-                            dashboard::DashboardAction::OpenChecks => {
-                                self.page = SettingsPage::Checks;
-                            }
-                            dashboard::DashboardAction::OpenGames => {
-                                self.page = SettingsPage::RegisteredGames;
-                            }
-                            dashboard::DashboardAction::OpenVpn => {
-                                self.page = SettingsPage::Vpn;
-                            }
-                        },
-                        SettingsPage::Checks => {
-                            let act = checks::render(ui, &self.state);
-                            self.handle_checks_action(act);
-                        }
-                        SettingsPage::Vpn => {
-                            let act = checks::render_vpn_page(ui, &self.state);
-                            self.handle_checks_action(act);
-                        }
-                        SettingsPage::RegisteredGames => {
-                            match games::render_registered_games(ui, &mut self.state) {
-                                games::GamesAction::None => {}
-                                games::GamesAction::SaveConfig => {
-                                    self.send_config_update(self.state.config.clone());
-                                }
-                                games::GamesAction::OpenSafelist => {
-                                    self.page = SettingsPage::Safelist;
-                                }
-                                games::GamesAction::OpenChecks => {
-                                    self.page = SettingsPage::Checks;
-                                }
-                            }
-                        }
-                        SettingsPage::Safelist => {
-                            match games::render_safelist_page(ui, &mut self.state) {
-                                games::GamesAction::None => {}
-                                games::GamesAction::SaveConfig => {
-                                    self.send_config_update(self.state.config.clone());
-                                }
-                                games::GamesAction::OpenSafelist => {
-                                    self.page = SettingsPage::Safelist;
-                                }
-                                games::GamesAction::OpenChecks => {
-                                    self.page = SettingsPage::Checks;
-                                }
-                            }
-                        }
-                        SettingsPage::System => {
-                            match settings::render_system_page(ui, &mut self.state) {
-                                settings::SettingsAction::None => {}
-                                settings::SettingsAction::SaveConfig => {
-                                    self.send_config_update(self.state.config.clone());
-                                }
-                                settings::SettingsAction::ToggleAutostart(enable) => {
-                                    self.send_toggle_autostart(enable);
-                                }
-                                settings::SettingsAction::SubmitAdminTicket => {
-                                    self.send_admin_ticket();
-                                }
-                                settings::SettingsAction::CheckRelease => {
-                                    self.trigger_release_check();
-                                }
-                                settings::SettingsAction::ConsultAi => {
-                                    self.send_ai_consult();
-                                }
-                                settings::SettingsAction::OpenDeveloper => {
-                                    self.page = SettingsPage::Developer;
-                                }
-                            }
-                        }
-                        SettingsPage::Developer => {
-                            match settings::render_developer_page(ui, &mut self.state) {
-                                settings::SettingsAction::None => {}
-                                settings::SettingsAction::SaveConfig => {
-                                    self.send_config_update(self.state.config.clone());
-                                }
-                                settings::SettingsAction::ToggleAutostart(enable) => {
-                                    self.send_toggle_autostart(enable);
-                                }
-                                settings::SettingsAction::SubmitAdminTicket => {
-                                    self.send_admin_ticket();
-                                }
-                                settings::SettingsAction::CheckRelease => {
-                                    self.trigger_release_check();
-                                }
-                                settings::SettingsAction::ConsultAi => {
-                                    self.send_ai_consult();
-                                }
-                                settings::SettingsAction::OpenDeveloper => {
-                                    self.page = SettingsPage::Developer;
-                                }
-                            }
-                        }
-                    }
-                    ui.add_space(theme::SP_XL);
-                });
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let outer_w = ui.available_width();
+                        let pad_x = theme::SP_XL;
+                        let inner_avail = (outer_w - pad_x * 2.0).max(320.0);
+                        let content_w = inner_avail.min(CONTENT_MAX_WIDTH);
+                        let side_pad = ((outer_w - content_w) * 0.5).max(pad_x);
+
+                        ui.add_space(theme::SP_XL);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            ui.add_space(side_pad);
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(content_w, 0.0),
+                                egui::Layout::top_down(egui::Align::LEFT),
+                                |ui| {
+                                    ui.set_width(content_w);
+                                    ui.spacing_mut().item_spacing.x = theme::SP_SM;
+                                    self.render_active_page(ui);
+                                },
+                            );
+                        });
+                        ui.add_space(theme::SP_XL);
+                    });
             });
+    }
+}
+
+impl DpingUiApp {
+    fn render_active_page(&mut self, ui: &mut egui::Ui) {
+        match self.page {
+            SettingsPage::Home => match dashboard::render(ui, &mut self.state) {
+                dashboard::DashboardAction::None => {}
+                dashboard::DashboardAction::Elevate => self.trigger_elevate_handoff(),
+                dashboard::DashboardAction::DisableVpns => {
+                    self.state.toast = Some((
+                        "Mematikan layanan & menjeda proses VPN/tunnel...".to_string(),
+                        false,
+                    ));
+                    self.send_vpn_command(IpcRequest::DisableDetectedVpns);
+                }
+                dashboard::DashboardAction::RestoreVpns => {
+                    self.state.toast = Some((
+                        "Menyalakan kembali layanan & proses VPN/tunnel...".to_string(),
+                        false,
+                    ));
+                    self.send_vpn_command(IpcRequest::RestoreDisabledVpns);
+                }
+                dashboard::DashboardAction::OpenChecks => {
+                    self.page = SettingsPage::Checks;
+                }
+                dashboard::DashboardAction::OpenGames => {
+                    self.page = SettingsPage::RegisteredGames;
+                }
+                dashboard::DashboardAction::OpenVpn => {
+                    self.page = SettingsPage::Vpn;
+                }
+            },
+            SettingsPage::Checks => {
+                let act = checks::render(ui, &self.state);
+                self.handle_checks_action(act);
+            }
+            SettingsPage::Vpn => {
+                let act = checks::render_vpn_page(ui, &self.state);
+                self.handle_checks_action(act);
+            }
+            SettingsPage::RegisteredGames => {
+                match games::render_registered_games(ui, &mut self.state) {
+                    games::GamesAction::None => {}
+                    games::GamesAction::SaveConfig => {
+                        self.send_config_update(self.state.config.clone());
+                    }
+                    games::GamesAction::OpenSafelist => {
+                        self.page = SettingsPage::Safelist;
+                    }
+                    games::GamesAction::OpenChecks => {
+                        self.page = SettingsPage::Checks;
+                    }
+                }
+            }
+            SettingsPage::Safelist => match games::render_safelist_page(ui, &mut self.state) {
+                games::GamesAction::None => {}
+                games::GamesAction::SaveConfig => {
+                    self.send_config_update(self.state.config.clone());
+                }
+                games::GamesAction::OpenSafelist => {
+                    self.page = SettingsPage::Safelist;
+                }
+                games::GamesAction::OpenChecks => {
+                    self.page = SettingsPage::Checks;
+                }
+            },
+            SettingsPage::System => match settings::render_system_page(ui, &mut self.state) {
+                settings::SettingsAction::None => {}
+                settings::SettingsAction::SaveConfig => {
+                    self.send_config_update(self.state.config.clone());
+                }
+                settings::SettingsAction::ToggleAutostart(enable) => {
+                    self.send_toggle_autostart(enable);
+                }
+                settings::SettingsAction::SubmitAdminTicket => {
+                    self.send_admin_ticket();
+                }
+                settings::SettingsAction::CheckRelease => {
+                    self.trigger_release_check();
+                }
+                settings::SettingsAction::ConsultAi => {
+                    self.send_ai_consult();
+                }
+                settings::SettingsAction::OpenDeveloper => {
+                    self.page = SettingsPage::Developer;
+                }
+            },
+            SettingsPage::Developer => {
+                match settings::render_developer_page(ui, &mut self.state) {
+                    settings::SettingsAction::None => {}
+                    settings::SettingsAction::SaveConfig => {
+                        self.send_config_update(self.state.config.clone());
+                    }
+                    settings::SettingsAction::ToggleAutostart(enable) => {
+                        self.send_toggle_autostart(enable);
+                    }
+                    settings::SettingsAction::SubmitAdminTicket => {
+                        self.send_admin_ticket();
+                    }
+                    settings::SettingsAction::CheckRelease => {
+                        self.trigger_release_check();
+                    }
+                    settings::SettingsAction::ConsultAi => {
+                        self.send_ai_consult();
+                    }
+                    settings::SettingsAction::OpenDeveloper => {
+                        self.page = SettingsPage::Developer;
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1027,11 +1070,17 @@ impl eframe::App for DpingUiApp {
 pub fn run_ui_window(data_paths: DataPaths) -> Result<(), Box<dyn Error>> {
     ensure_daemon_running();
 
+    let icon = egui::IconData {
+        rgba: LOGO_RGBA_64.to_vec(),
+        width: 64,
+        height: 64,
+    };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(UI_WINDOW_TITLE)
-            .with_inner_size([1020.0, 680.0])
-            .with_min_inner_size([800.0, 520.0]),
+            .with_icon(std::sync::Arc::new(icon))
+            .with_inner_size([1060.0, 720.0])
+            .with_min_inner_size([900.0, 600.0]),
         ..Default::default()
     };
 
@@ -1040,7 +1089,7 @@ pub fn run_ui_window(data_paths: DataPaths) -> Result<(), Box<dyn Error>> {
         options,
         Box::new(move |cc| {
             theme::apply_theme(&cc.egui_ctx);
-            Ok(Box::new(DpingUiApp::new(data_paths)))
+            Ok(Box::new(DpingUiApp::new(&cc.egui_ctx, data_paths)))
         }),
     )?;
     Ok(())

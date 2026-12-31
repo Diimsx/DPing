@@ -1,6 +1,7 @@
 use eframe::egui::{self, RichText};
 
 use crate::config::{AppConfig, GameEntry, builtin_game_catalog};
+use crate::win::process::detect_running_gui_apps;
 
 use super::DpingUiState;
 use super::theme::{self, IconKind};
@@ -43,7 +44,17 @@ pub(crate) fn toggle_catalog_game(config: &mut AppConfig, template: &GameEntry, 
     }
 }
 
-/// Discord `Registered Games`-inspired page: Current Game card, divider, toggle rows, Related Settings.
+fn open_auto_detect_picker(state: &mut DpingUiState) {
+    state.show_manual_game_form = true;
+    state.detected_apps = detect_running_gui_apps();
+    state.selected_detected_idx = if state.detected_apps.is_empty() {
+        None
+    } else {
+        Some(0)
+    };
+}
+
+/// Discord `Registered Games`-inspired page: Current Game card, auto-detect app picker, toggle rows.
 pub(crate) fn render_registered_games(ui: &mut egui::Ui, state: &mut DpingUiState) -> GamesAction {
     let mut action = GamesAction::None;
 
@@ -76,7 +87,9 @@ pub(crate) fn render_registered_games(ui: &mut egui::Ui, state: &mut DpingUiStat
                     });
                     ui.label(
                         RichText::new(match current_ping {
-                            Some(ms) => format!("Sedang dipantau · Ping {ms:.1} ms · Jitter {current_jitter:.1} ms"),
+                            Some(ms) => format!(
+                                "Sedang dipantau · Ping {ms:.1} ms · Jitter {current_jitter:.1} ms"
+                            ),
                             None => "Sedang dipantau · Menunggu sampel ping server".to_string(),
                         })
                         .color(theme::TEXT_MUTED)
@@ -106,7 +119,7 @@ pub(crate) fn render_registered_games(ui: &mut egui::Ui, state: &mut DpingUiStat
                     if ui
                         .add(
                             egui::Button::new(
-                                RichText::new("Tambahkan manual")
+                                RichText::new("Tambahkan!")
                                     .color(theme::INFO)
                                     .size(theme::FS_LABEL),
                             )
@@ -114,81 +127,200 @@ pub(crate) fn render_registered_games(ui: &mut egui::Ui, state: &mut DpingUiStat
                         )
                         .clicked()
                     {
-                        state.show_manual_game_form = !state.show_manual_game_form;
+                        if state.show_manual_game_form {
+                            state.show_manual_game_form = false;
+                        } else {
+                            open_auto_detect_picker(state);
+                        }
                     }
                 });
             });
         }
     });
 
+    // Discord-style Auto-Detect Game Picker dropdown!
     if state.show_manual_game_form {
         ui.add_space(theme::SP_SM);
-        theme::subtle_frame().show(ui, |ui| {
+        theme::card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(
-                RichText::new("Tambah Game Manual")
-                    .color(theme::TEXT)
-                    .strong(),
-            );
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Pilih Game / Aplikasi yang Sedang Berjalan")
+                        .color(theme::TEXT)
+                        .strong(),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Tutup")
+                                    .color(theme::TEXT_MUTED)
+                                    .size(theme::FS_LABEL),
+                            )
+                            .frame(false),
+                        )
+                        .clicked()
+                    {
+                        state.show_manual_game_form = false;
+                    }
+                    if theme::secondary_button(ui, "Segarkan").clicked() {
+                        open_auto_detect_picker(state);
+                    }
+                });
+            });
             ui.add_space(theme::SP_XS);
+            ui.label(
+                RichText::new(
+                    "DPing mendeteksi jendela aplikasi aktif tanpa membuka handle ke proses game (aman anti-cheat).",
+                )
+                .color(theme::TEXT_MUTED)
+                .size(theme::FS_CAPTION),
+            );
+            ui.add_space(theme::SP_SM);
+
+            let selected_label = state
+                .selected_detected_idx
+                .and_then(|i| state.detected_apps.get(i))
+                .map(|app| format!("{} ({})", app.display_name, app.exe_name))
+                .unwrap_or_else(|| {
+                    if state.detected_apps.is_empty() {
+                        "Tidak ada aplikasi jendela terdeteksi".to_string()
+                    } else {
+                        "Pilih aplikasi...".to_string()
+                    }
+                });
+
             ui.horizontal_wrapped(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut state.new_game_name)
-                        .hint_text("Nama game")
-                        .desired_width(150.0),
-                );
-                ui.add(
-                    egui::TextEdit::singleline(&mut state.new_game_exe)
-                        .hint_text("Nama file .exe")
-                        .desired_width(190.0),
-                );
-                ui.add(
-                    egui::TextEdit::singleline(&mut state.new_game_launcher)
-                        .hint_text("Launcher (opsional)")
-                        .desired_width(160.0),
-                );
-                if theme::primary_button(ui, "Tambahkan").clicked() {
-                    let name = state.new_game_name.trim();
-                    let exe = state.new_game_exe.trim();
-                    if !name.is_empty() && !exe.is_empty() {
-                        let id = name.to_ascii_lowercase().replace(' ', "_");
-                        let launcher = state.new_game_launcher.trim();
-                        state.config.games.push(GameEntry {
-                            id,
-                            display_name: name.to_string(),
-                            exe_name: exe.to_string(),
-                            owned_by_launcher: if launcher.is_empty() {
-                                None
-                            } else {
-                                Some(launcher.to_string())
-                            },
-                            enabled: true,
-                        });
-                        state.new_game_name.clear();
-                        state.new_game_exe.clear();
-                        state.new_game_launcher.clear();
+                egui::ComboBox::from_id_salt("auto_detect_game_picker")
+                    .selected_text(selected_label)
+                    .width((ui.available_width() - 130.0).clamp(220.0, 480.0))
+                    .show_ui(ui, |ui| {
+                        for (idx, app) in state.detected_apps.iter().enumerate() {
+                            let row = format!("{} ({})", app.display_name, app.exe_name);
+                            ui.selectable_value(&mut state.selected_detected_idx, Some(idx), row);
+                        }
+                    });
+
+                let can_add = state
+                    .selected_detected_idx
+                    .and_then(|i| state.detected_apps.get(i))
+                    .is_some();
+                if ui
+                    .add_enabled(
+                        can_add,
+                        egui::Button::new(
+                            RichText::new("Tambah Game")
+                                .color(egui::Color32::WHITE)
+                                .strong(),
+                        )
+                        .fill(theme::ACCENT)
+                        .stroke(egui::Stroke::new(1.0, theme::ACCENT_HOVER))
+                        .corner_radius(egui::CornerRadius::same(theme::R_SM))
+                        .min_size(egui::vec2(0.0, 30.0)),
+                    )
+                    .clicked()
+                {
+                    if let Some(app) = state
+                        .selected_detected_idx
+                        .and_then(|i| state.detected_apps.get(i))
+                        .cloned()
+                    {
+                        if let Some(existing) = state
+                            .config
+                            .games
+                            .iter_mut()
+                            .find(|g| g.exe_name.eq_ignore_ascii_case(&app.exe_name))
+                        {
+                            existing.enabled = true;
+                        } else {
+                            let base_id = app
+                                .exe_name
+                                .trim_end_matches(".exe")
+                                .trim_end_matches(".EXE")
+                                .to_ascii_lowercase()
+                                .replace(' ', "_");
+                            state.config.games.push(GameEntry {
+                                id: base_id,
+                                display_name: app.display_name.clone(),
+                                exe_name: app.exe_name.clone(),
+                                owned_by_launcher: None,
+                                enabled: true,
+                            });
+                        }
+                        state.toast = Some((
+                            format!("{} ditambahkan ke daftar game.", app.display_name),
+                            false,
+                        ));
                         state.show_manual_game_form = false;
                         action = GamesAction::SaveConfig;
                     }
                 }
+            });
+
+            ui.add_space(theme::SP_SM);
+            ui.collapsing("Input manual (.exe) jika game belum dibuka", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.new_game_name)
+                            .hint_text("Nama game")
+                            .desired_width(150.0),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.new_game_exe)
+                            .hint_text("Nama file .exe")
+                            .desired_width(180.0),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.new_game_launcher)
+                            .hint_text("Launcher (opsional)")
+                            .desired_width(150.0),
+                    );
+                    if theme::secondary_button(ui, "Tambahkan Manual").clicked() {
+                        let name = state.new_game_name.trim();
+                        let exe = state.new_game_exe.trim();
+                        if !name.is_empty() && !exe.is_empty() {
+                            let id = name.to_ascii_lowercase().replace(' ', "_");
+                            let launcher = state.new_game_launcher.trim();
+                            state.config.games.push(GameEntry {
+                                id,
+                                display_name: name.to_string(),
+                                exe_name: exe.to_string(),
+                                owned_by_launcher: if launcher.is_empty() {
+                                    None
+                                } else {
+                                    Some(launcher.to_string())
+                                },
+                                enabled: true,
+                            });
+                            state.new_game_name.clear();
+                            state.new_game_exe.clear();
+                            state.new_game_launcher.clear();
+                            state.show_manual_game_form = false;
+                            action = GamesAction::SaveConfig;
+                        }
+                    }
+                });
             });
         });
     }
 
     theme::section_divider(ui);
 
-    // 2. Registered / Added Games list (matches Discord's exact clean toggle list).
-    ui.horizontal(|ui| {
+    // 2. Registered / Added Games list.
+    ui.horizontal_wrapped(|ui| {
         theme::section_header(
             ui,
             "Game Terdaftar",
             Some("Aktifkan toggle agar DPing otomatis menjaga koneksi saat game berjalan."),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if theme::secondary_button(ui, "+ Tambah").clicked() {
+                open_auto_detect_picker(state);
+            }
             ui.add(
                 egui::TextEdit::singleline(&mut state.game_search)
                     .hint_text("Cari game...")
-                    .desired_width(190.0),
+                    .desired_width(170.0),
             );
         });
     });
@@ -200,7 +332,6 @@ pub(crate) fn render_registered_games(ui: &mut egui::Ui, state: &mut DpingUiStat
         .into_iter()
         .filter(|g| query.is_empty() || g.display_name.to_ascii_lowercase().contains(&query))
         .collect();
-    // Show enabled games first so active games stay right at the top like Discord!
     filtered.sort_by_key(|g| (!g.enabled, g.display_name.to_ascii_lowercase()));
 
     let mut changed = false;
@@ -307,7 +438,7 @@ pub(crate) fn render_registered_games(ui: &mut egui::Ui, state: &mut DpingUiStat
 
     theme::section_divider(ui);
 
-    // 3. Related Settings cards (mirrors Discord screenshot).
+    // 3. Related Settings cards.
     ui.label(
         RichText::new("Pengaturan Terkait")
             .color(theme::TEXT_MUTED)

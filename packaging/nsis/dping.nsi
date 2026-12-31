@@ -13,6 +13,9 @@ Unicode True
 !ifndef LICENSE_PATH
   !define LICENSE_PATH "..\..\LICENSE"
 !endif
+!ifndef ICON_PATH
+  !define ICON_PATH "..\..\assets\dping.ico"
+!endif
 
 !define APP_NAME "DPing"
 !define APP_PUBLISHER "Diimsx"
@@ -43,6 +46,8 @@ VIAddVersionKey "LegalCopyright" "Copyright (c) 2026 Diimsx"
 !include "FileFunc.nsh"
 
 !define MUI_ABORTWARNING
+!define MUI_ICON "${ICON_PATH}"
+!define MUI_UNICON "${ICON_PATH}"
 
 ; Welcome page copy (Indonesian)
 !define MUI_WELCOMEPAGE_TITLE "Selamat Datang di Installer DPing"

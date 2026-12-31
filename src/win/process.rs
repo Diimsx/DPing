@@ -440,6 +440,135 @@ fn decode_image_name_safe(
     String::from_utf16_lossy(&utf16)
 }
 
+/// Running desktop window candidate surfaced by the Discord-style auto-detect game picker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetectedGuiApp {
+    pub display_name: String,
+    pub exe_name: String,
+    pub pid: u32,
+}
+
+const IGNORED_PICKER_EXES: &[&str] = &[
+    "dping.exe",
+    "explorer.exe",
+    "textinputhost.exe",
+    "applicationframehost.exe",
+    "shellexperiencehost.exe",
+    "startmenuexperiencehost.exe",
+    "searchhost.exe",
+    "systemsettings.exe",
+    "lockapp.exe",
+    "taskmgr.exe",
+    "nvidia overlay.exe",
+    "nahimicsvc64.exe",
+    "widgets.exe",
+];
+
+/// Deduplicates, filters OS/self entries, and sorts auto-detected desktop windows cleanly.
+pub fn filter_detected_app_candidates(
+    raw: Vec<DetectedGuiApp>,
+    self_pid: u32,
+) -> Vec<DetectedGuiApp> {
+    let mut seen_exes = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for mut app in raw {
+        let exe = exe_basename(&app.exe_name).trim().to_string();
+        let title = app.display_name.trim().to_string();
+        if app.pid == 0 || app.pid == self_pid || exe.is_empty() || title.is_empty() {
+            continue;
+        }
+        let exe_low = exe.to_ascii_lowercase();
+        if IGNORED_PICKER_EXES.iter().any(|ignored| *ignored == exe_low) {
+            continue;
+        }
+        if !seen_exes.insert(exe_low) {
+            continue;
+        }
+        app.exe_name = exe;
+        // Truncate overly long window titles cleanly for compact dropdown rows.
+        app.display_name = if title.chars().count() > 56 {
+            let head: String = title.chars().take(53).collect();
+            format!("{head}...")
+        } else {
+            title
+        };
+        out.push(app);
+    }
+    out.sort_by(|a, b| {
+        a.display_name
+            .to_ascii_lowercase()
+            .cmp(&b.display_name.to_ascii_lowercase())
+    });
+    out
+}
+
+/// Passively discovers visible desktop applications/games using `EnumWindows` and
+/// `NtQuerySystemInformation` — zero `OpenProcess` handles on game or anti-cheat processes.
+pub fn detect_running_gui_apps() -> Vec<DetectedGuiApp> {
+    use std::collections::HashMap;
+    use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GWL_EXSTYLE, GetWindowLongW, GetWindowTextLengthW, GetWindowTextW,
+        GetWindowThreadProcessId, IsWindowVisible, WS_EX_TOOLWINDOW,
+    };
+    use windows::core::BOOL;
+
+    let procs = match WinProcessEnumerator.list_processes() {
+        Ok(list) => list,
+        Err(_) => return Vec::new(),
+    };
+    let names_by_pid: HashMap<u32, String> = procs
+        .into_iter()
+        .map(|p| (p.pid, exe_basename(&p.name).to_string()))
+        .collect();
+
+    struct EnumCtx<'a> {
+        names_by_pid: &'a HashMap<u32, String>,
+        out: Vec<DetectedGuiApp>,
+    }
+
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        // SAFETY: `lparam` points to the stack-allocated `EnumCtx` for the duration of `EnumWindows`.
+        let ctx = unsafe { &mut *(lparam.0 as *mut EnumCtx<'_>) };
+        if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+            return BOOL(1);
+        }
+        let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
+        if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
+            return BOOL(1);
+        }
+        let title_len = unsafe { GetWindowTextLengthW(hwnd) };
+        if title_len <= 0 {
+            return BOOL(1);
+        }
+        let mut buf = vec![0u16; (title_len as usize).saturating_add(1)];
+        let copied = unsafe { GetWindowTextW(hwnd, &mut buf) };
+        if copied <= 0 {
+            return BOOL(1);
+        }
+        let title = String::from_utf16_lossy(&buf[..copied as usize]);
+        let mut pid = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        }
+        if let Some(exe_name) = ctx.names_by_pid.get(&pid) {
+            ctx.out.push(DetectedGuiApp {
+                display_name: title,
+                exe_name: exe_name.clone(),
+                pid,
+            });
+        }
+        BOOL(1)
+    }
+
+    let mut ctx = EnumCtx {
+        names_by_pid: &names_by_pid,
+        out: Vec::new(),
+    };
+    let _ = unsafe { EnumWindows(Some(enum_cb), LPARAM((&mut ctx as *mut EnumCtx<'_>) as isize)) };
+    filter_detected_app_candidates(ctx.out, std::process::id())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -522,5 +651,45 @@ mod tests {
             backing.as_ptr() as usize + backing.len(),
         );
         assert_eq!(decoded, "game.exe");
+    }
+
+    #[test]
+    fn test_filter_detected_app_candidates_dedupes_and_skips_os_and_self() {
+        let raw = vec![
+            DetectedGuiApp {
+                display_name: "DPing — Pendamping Latensi Game".to_string(),
+                exe_name: "dping.exe".to_string(),
+                pid: 100,
+            },
+            DetectedGuiApp {
+                display_name: "Self Window".to_string(),
+                exe_name: "mytest.exe".to_string(),
+                pid: 42,
+            },
+            DetectedGuiApp {
+                display_name: "Program Manager".to_string(),
+                exe_name: "explorer.exe".to_string(),
+                pid: 200,
+            },
+            DetectedGuiApp {
+                display_name: "VALORANT  ".to_string(),
+                exe_name: "VALORANT-Win64-Shipping.exe".to_string(),
+                pid: 300,
+            },
+            DetectedGuiApp {
+                display_name: "Duplicate Valorant".to_string(),
+                exe_name: "valorant-win64-shipping.exe".to_string(),
+                pid: 300,
+            },
+            DetectedGuiApp {
+                display_name: "Blender 4.3".to_string(),
+                exe_name: "blender.exe".to_string(),
+                pid: 400,
+            },
+        ];
+        let filtered = filter_detected_app_candidates(raw, 42);
+        assert_eq!(filtered.len(), 2);
+        assert_eq!(filtered[0].display_name, "Blender 4.3");
+        assert_eq!(filtered[1].display_name, "VALORANT");
     }
 }
