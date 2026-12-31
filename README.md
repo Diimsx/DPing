@@ -5,7 +5,7 @@
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078d4?style=flat-square)](https://github.com/Diimsx/DPing/releases/latest)
 [![License](https://img.shields.io/badge/license-MIT-22c55e?style=flat-square)](LICENSE)
 
-> *Tahu persis kenapa ping game kamu spike — tanpa driver kernel, tanpa ribet, dan aman untuk anti-cheat.*
+> *Tahu persis kenapa ping game kamu terkena spike - tanpa driver kernel, tanpa ribet, dan aman untuk anti-cheat.*
 
 ## 🌟 Highlights
 
