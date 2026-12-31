@@ -628,6 +628,8 @@ mod tests {
             status_headline: String::new(),
             recommended_actions: Vec::new(),
             vpn_disabled_names: Vec::new(),
+            active_dns_override: Vec::new(),
+            active_dns_interface: None,
             latest_report: Some(SessionReport {
                 session_id: "s1".to_string(),
                 game_name: "Valorant".to_string(),

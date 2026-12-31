@@ -15,8 +15,8 @@ use crate::pii::{
     SanitizedBundle, UnknownIssueTicket,
 };
 use crate::snapshot::{
-    clear_snapshot, load_snapshot, plan_crash_recovery, save_snapshot_atomic, LiveProcessInfo,
-    SnapshotLoadStatus, SuspendedProcessRecord, SystemSnapshot,
+    DnsBackup, LiveProcessInfo, SnapshotLoadStatus, SuspendedProcessRecord, SystemSnapshot,
+    clear_snapshot, load_snapshot, plan_crash_recovery, save_snapshot_atomic,
 };
 use crate::storage::{append_rotating_jsonl, DataPaths};
 use crate::win::adapter::{detect_vpn_processes, is_vpn_process_name, is_vpn_service_candidate};
@@ -132,6 +132,10 @@ pub struct EngineStatusSnapshot {
     pub recommended_actions: Vec<String>,
     #[serde(default)]
     pub vpn_disabled_names: Vec<String>,
+    #[serde(default)]
+    pub active_dns_override: Vec<String>,
+    #[serde(default)]
+    pub active_dns_interface: Option<String>,
     pub latest_report: Option<SessionReport>,
 }
 
@@ -255,6 +259,9 @@ where
     rollback_clean: bool,
     vpn_services_disabled: Vec<crate::snapshot::ServiceBackup>,
     vpn_suspended_disabled: Vec<SuspendedProcessRecord>,
+    manual_dns_backup: Option<DnsBackup>,
+    manual_dns_servers: Vec<String>,
+    manual_dns_interface: Option<String>,
     current_ping_ms: Option<f32>,
     current_jitter_ms: f32,
     current_loss_pct: f32,
@@ -307,6 +314,9 @@ where
             rollback_clean: true,
             vpn_services_disabled: Vec::new(),
             vpn_suspended_disabled: Vec::new(),
+            manual_dns_backup: None,
+            manual_dns_servers: Vec::new(),
+            manual_dns_interface: None,
             current_ping_ms: None,
             current_jitter_ms: 0.0,
             current_loss_pct: 0.0,
@@ -386,6 +396,8 @@ where
                 })
                 .unwrap_or_default(),
             vpn_disabled_names: self.collect_vpn_disabled_names(),
+            active_dns_override: self.manual_dns_servers.clone(),
+            active_dns_interface: self.manual_dns_interface.clone(),
             latest_report: report,
         }
     }
@@ -407,13 +419,19 @@ where
         if let Some(session) = &mut self.active_session {
             session.snapshot.vpn_services = self.vpn_services_disabled.clone();
             session.snapshot.suspended_vpn_processes = self.vpn_suspended_disabled.clone();
+            if self.manual_dns_backup.is_some() {
+                session.snapshot.dns_backup = self.manual_dns_backup.clone();
+            }
             save_snapshot_atomic(&self.paths.snapshot_path, &session.snapshot)
                 .map_err(|e| EngineError::Snapshot(e.to_string()))?;
             self.rollback_clean = false;
             return Ok(());
         }
 
-        if self.vpn_services_disabled.is_empty() && self.vpn_suspended_disabled.is_empty() {
+        if self.vpn_services_disabled.is_empty()
+            && self.vpn_suspended_disabled.is_empty()
+            && self.manual_dns_backup.is_none()
+        {
             clear_snapshot(&self.paths.snapshot_path)
                 .map_err(|e| EngineError::Snapshot(e.to_string()))?;
             self.rollback_clean = true;
@@ -422,14 +440,14 @@ where
 
         let snap = SystemSnapshot {
             session_active: false,
-            session_id: "manual-vpn".to_string(),
+            session_id: "manual-overrides".to_string(),
             created_at_epoch_s: current_epoch_s(),
             qos_policies_created: Vec::new(),
             previous_nla_value: None,
             services: Vec::new(),
             suspended_processes: Vec::new(),
             adapter_power_tweak: None,
-            dns_backup: None,
+            dns_backup: self.manual_dns_backup.clone(),
             wifi_autoconf_backup: None,
             vpn_services: self.vpn_services_disabled.clone(),
             suspended_vpn_processes: self.vpn_suspended_disabled.clone(),
@@ -438,6 +456,111 @@ where
             .map_err(|e| EngineError::Snapshot(e.to_string()))?;
         self.rollback_clean = false;
         Ok(())
+    }
+
+    /// Applies a custom IPv4 DNS server list to the currently active Wi-Fi/network adapter,
+    /// keeping the original DNS/DHCP backup in `snapshot.json` for safe rollback.
+    pub fn apply_dns_override(&mut self, servers: &[String]) -> Result<String, String> {
+        if self.mode != EngineMode::FullAdmin {
+            return Err("Butuh izin Admin untuk mengubah DNS adapter aktif.".to_string());
+        }
+        let mut parsed_ips = Vec::new();
+        let mut clean_strs = Vec::new();
+        for raw in servers.iter().take(2) {
+            let trimmed = raw.trim();
+            let ip: IpAddr = trimmed
+                .parse()
+                .map_err(|_| format!("alamat DNS tidak valid: '{trimmed}'"))?;
+            let IpAddr::V4(v4) = ip else {
+                return Err(format!("hanya alamat DNS IPv4 yang didukung: '{trimmed}'"));
+            };
+            if v4.is_unspecified() || v4.is_multicast() {
+                return Err(format!("alamat DNS tidak diizinkan: '{trimmed}'"));
+            }
+            if !parsed_ips.contains(&ip) {
+                parsed_ips.push(ip);
+                clean_strs.push(v4.to_string());
+            }
+        }
+        if parsed_ips.is_empty() {
+            return Err("pilih minimal satu server DNS terlebih dahulu.".to_string());
+        }
+
+        let probe_dest: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1));
+        let if_index = self
+            .prober
+            .best_interface_for(probe_dest)
+            .map_err(|e| format!("gagal mendeteksi adapter aktif: {e}"))?;
+        let audit = self
+            .auditor
+            .audit_active_adapter(if_index)
+            .map_err(|e| format!("gagal membaca informasi adapter aktif: {e}"))?;
+        let target_id = audit
+            .wifi_interface_guid
+            .clone()
+            .unwrap_or_else(|| audit.interface_name.clone());
+        let display_iface = audit.interface_name.clone();
+
+        let new_backup = self
+            .mutator
+            .set_adapter_dns(&target_id, &parsed_ips)
+            .map_err(|e| format!("gagal menerapkan DNS ke {display_iface}: {e}"))?;
+
+        let prev_backup = self.manual_dns_backup.clone();
+        let prev_servers = self.manual_dns_servers.clone();
+        let prev_iface = self.manual_dns_interface.clone();
+
+        let keep_original = prev_backup
+            .as_ref()
+            .is_some_and(|b| b.interface_luid.eq_ignore_ascii_case(&new_backup.interface_luid));
+        self.manual_dns_backup = if keep_original {
+            prev_backup.clone()
+        } else {
+            Some(new_backup.clone())
+        };
+        self.manual_dns_servers = clean_strs.clone();
+        self.manual_dns_interface = Some(display_iface.clone());
+
+        if let Err(err) = self.persist_vpn_snapshot() {
+            let _ = self.mutator.restore_adapter_dns(&new_backup);
+            self.manual_dns_backup = prev_backup;
+            self.manual_dns_servers = prev_servers;
+            self.manual_dns_interface = prev_iface;
+            return Err(format!("gagal menyimpan snapshot pemulihan DNS: {err}"));
+        }
+
+        Ok(format!(
+            "DNS {} diterapkan ke {display_iface}.",
+            clean_strs.join(", ")
+        ))
+    }
+
+    /// Restores the active adapter's original DNS/DHCP settings saved by `apply_dns_override`.
+    pub fn restore_dns_override(&mut self) -> Result<String, String> {
+        if self.mode != EngineMode::FullAdmin {
+            return Err("Butuh izin Admin untuk memulihkan DNS adapter.".to_string());
+        }
+        let Some(backup) = self.manual_dns_backup.clone() else {
+            return Ok("DNS sudah memakai pengaturan awal sistem.".to_string());
+        };
+        let iface_label = self
+            .manual_dns_interface
+            .clone()
+            .unwrap_or_else(|| backup.interface_luid.clone());
+
+        self.mutator
+            .restore_adapter_dns(&backup)
+            .map_err(|e| format!("gagal memulihkan DNS {iface_label}: {e}"))?;
+
+        self.manual_dns_backup = None;
+        self.manual_dns_servers.clear();
+        self.manual_dns_interface = None;
+        if let Some(session) = &mut self.active_session {
+            session.snapshot.dns_backup = None;
+        }
+        self.persist_vpn_snapshot().map_err(|e| e.to_string())?;
+
+        Ok(format!("DNS {iface_label} dikembalikan ke setelan semula."))
     }
 
     /// Stops detected VPN/tunnel Windows services and suspends non-service VPN/tunnel background
@@ -859,6 +982,11 @@ where
                     self.rollback_clean = false;
                 }
             }
+            if self.mode == EngineMode::FullAdmin && self.manual_dns_backup.is_some() {
+                if self.restore_dns_override().is_err() {
+                    self.rollback_clean = false;
+                }
+            }
             if !self.rollback_clean {
                 return Err(EngineError::Snapshot(
                     "gagal mengembalikan seluruh perubahan sistem; snapshot pemulihan dipertahankan"
@@ -875,6 +1003,16 @@ where
                 self.rollback_clean = false;
                 return Err(EngineError::Snapshot(
                     "gagal memulihkan VPN/tunnel yang sempat dimatikan; snapshot pemulihan dipertahankan"
+                        .to_string(),
+                ));
+            }
+        }
+
+        if self.mode == EngineMode::FullAdmin && self.manual_dns_backup.is_some() {
+            if self.restore_dns_override().is_err() {
+                self.rollback_clean = false;
+                return Err(EngineError::Snapshot(
+                    "gagal memulihkan DNS kustom ke setelan awal; snapshot pemulihan dipertahankan"
                         .to_string(),
                 ));
             }
@@ -948,7 +1086,7 @@ where
             services: Vec::new(),
             suspended_processes: Vec::new(),
             adapter_power_tweak: None,
-            dns_backup: None,
+            dns_backup: self.manual_dns_backup.clone(),
             wifi_autoconf_backup: None,
             vpn_services: self.vpn_services_disabled.clone(),
             suspended_vpn_processes: self.vpn_suspended_disabled.clone(),
@@ -1711,9 +1849,11 @@ where
                 }
             }
 
-            if let Some(dns) = &plan.dns_to_restore {
-                if self.mutator.restore_adapter_dns(dns).is_err() {
-                    rollback_ok = false;
+            if self.manual_dns_backup.is_none() {
+                if let Some(dns) = &plan.dns_to_restore {
+                    if self.mutator.restore_adapter_dns(dns).is_err() {
+                        rollback_ok = false;
+                    }
                 }
             }
 
@@ -1730,19 +1870,20 @@ where
             }
 
             if rollback_ok {
-                let keep_vpn = !self.vpn_services_disabled.is_empty()
-                    || !self.vpn_suspended_disabled.is_empty();
-                if keep_vpn {
+                let keep_overrides = !self.vpn_services_disabled.is_empty()
+                    || !self.vpn_suspended_disabled.is_empty()
+                    || self.manual_dns_backup.is_some();
+                if keep_overrides {
                     let idle_snap = SystemSnapshot {
                         session_active: false,
-                        session_id: "manual-vpn".to_string(),
+                        session_id: "manual-overrides".to_string(),
                         created_at_epoch_s: current_epoch_s(),
                         qos_policies_created: Vec::new(),
                         previous_nla_value: None,
                         services: Vec::new(),
                         suspended_processes: Vec::new(),
                         adapter_power_tweak: None,
-                        dns_backup: None,
+                        dns_backup: self.manual_dns_backup.clone(),
                         wifi_autoconf_backup: None,
                         vpn_services: self.vpn_services_disabled.clone(),
                         suspended_vpn_processes: self.vpn_suspended_disabled.clone(),
@@ -1780,10 +1921,11 @@ where
             );
         }
 
-        let keep_vpn =
-            !self.vpn_services_disabled.is_empty() || !self.vpn_suspended_disabled.is_empty();
+        let keep_overrides = !self.vpn_services_disabled.is_empty()
+            || !self.vpn_suspended_disabled.is_empty()
+            || self.manual_dns_backup.is_some();
         self.latest_report = Some(report);
-        self.rollback_clean = rollback_ok && !keep_vpn;
+        self.rollback_clean = rollback_ok && !keep_overrides;
         self.tray = TrayIndicator::IdleGray;
         self.current_ping_ms = None;
         self.current_jitter_ms = 0.0;
@@ -3790,5 +3932,217 @@ mod tests {
         assert_eq!(h.p50_ms, Some(50.0));
         assert_eq!(h.p95_ms, Some(95.0));
         assert_eq!(h.p99_ms, Some(99.0));
+    }
+
+    #[test]
+    fn test_engine_apply_and_restore_dns_preserves_original_backup_across_switch() {
+        #[derive(Clone, Default)]
+        struct DnsMock {
+            applied: Arc<Mutex<Vec<(String, Vec<String>)>>>,
+            restored: Arc<Mutex<Vec<DnsBackup>>>,
+            current_dns: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl ProcessEnumerator for DnsMock {
+            fn list_processes(&self) -> io::Result<Vec<LiveProcessInfo>> {
+                Ok(Vec::new())
+            }
+        }
+        impl NetworkProber for DnsMock {
+            fn discover_tcp_endpoints(&self, _pid: u32) -> io::Result<Vec<RemoteEndpoint>> {
+                Ok(Vec::new())
+            }
+            fn best_interface_for(&self, _dest: IpAddr) -> io::Result<u32> {
+                Ok(12)
+            }
+            fn bounded_traceroute(
+                &self,
+                _dest: IpAddr,
+                _max_ttl: u8,
+            ) -> io::Result<Vec<(u8, Option<IpAddr>, Option<f32>)>> {
+                Ok(Vec::new())
+            }
+            fn ping_once(&self, _dest: IpAddr, _timeout_ms: u32) -> io::Result<Option<f32>> {
+                Ok(None)
+            }
+        }
+        impl AdapterAuditor for DnsMock {
+            fn audit_active_adapter(&self, _if_index: u32) -> io::Result<AdapterAudit> {
+                Ok(AdapterAudit {
+                    interface_name: "Wi-Fi".to_string(),
+                    link_type: LinkType::WiFi,
+                    wifi_band_ghz: Some(5.0),
+                    signal_percent: Some(75),
+                    link_speed_mbps: 866,
+                    power_saving_enabled: Some(false),
+                    dns_servers: self.current_dns.lock().unwrap().clone(),
+                    dns_probe_ms: Some(8.0),
+                    wifi_interface_guid: Some("{11111111-2222-3333-4444-555555555555}".to_string()),
+                    active_vpns: Vec::new(),
+                })
+            }
+            fn benchmark_dns(&self, _candidates: &[IpAddr]) -> Vec<(IpAddr, Option<f32>)> {
+                Vec::new()
+            }
+        }
+        impl EtwTrafficSource for DnsMock {
+            fn start(&mut self) -> Result<(), EtwError> {
+                Ok(())
+            }
+            fn snapshot_and_reset_rates(&mut self) -> Vec<ProcessBandwidth> {
+                Vec::new()
+            }
+            fn recent_udp_endpoints(&self, _pid: u32) -> Vec<RemoteEndpoint> {
+                Vec::new()
+            }
+        }
+        impl SystemMutator for DnsMock {
+            fn apply_active_qos(
+                &self,
+                _game_exe: &str,
+                _throttle_exes: &[String],
+            ) -> Result<QosApplyBackup, WinMutateError> {
+                Ok(QosApplyBackup {
+                    policy_names: Vec::new(),
+                    previous_nla_value: None,
+                })
+            }
+            fn clear_active_qos(
+                &self,
+                _policy_names: &[String],
+                _previous_nla: Option<&str>,
+            ) -> Result<(), WinMutateError> {
+                Ok(())
+            }
+            fn pause_update_services(&self) -> Result<Vec<ServiceBackup>, WinMutateError> {
+                Ok(Vec::new())
+            }
+            fn restore_services(&self, _backups: &[ServiceBackup]) -> Result<(), WinMutateError> {
+                Ok(())
+            }
+            fn lower_process_priority(&self, _pid: u32) -> Result<(), WinMutateError> {
+                Ok(())
+            }
+            fn suspend_process(
+                &self,
+                pid: u32,
+                creation_time_100ns: u64,
+                image_name: &str,
+            ) -> Result<SuspendedProcessRecord, WinMutateError> {
+                Ok(SuspendedProcessRecord {
+                    pid,
+                    creation_time_100ns,
+                    image_name: image_name.to_string(),
+                })
+            }
+            fn resume_process(&self, _record: &SuspendedProcessRecord) -> Result<(), WinMutateError> {
+                Ok(())
+            }
+            fn set_adapter_power_saving(
+                &self,
+                _if_luid: &str,
+                _enabled: bool,
+            ) -> Result<Option<(String, String)>, WinMutateError> {
+                Ok(None)
+            }
+            fn set_adapter_dns(
+                &self,
+                if_luid: &str,
+                dns_servers: &[IpAddr],
+            ) -> Result<DnsBackup, WinMutateError> {
+                let mut cur = self.current_dns.lock().unwrap();
+                let prev = cur.clone();
+                let next: Vec<String> = dns_servers.iter().map(ToString::to_string).collect();
+                *cur = next.clone();
+                self.applied
+                    .lock()
+                    .unwrap()
+                    .push((if_luid.to_string(), next));
+                Ok(DnsBackup {
+                    interface_luid: if_luid.to_string(),
+                    previous_ipv4_dns: prev,
+                })
+            }
+            fn restore_adapter_dns(&self, backup: &DnsBackup) -> Result<(), WinMutateError> {
+                *self.current_dns.lock().unwrap() = backup.previous_ipv4_dns.clone();
+                self.restored.lock().unwrap().push(backup.clone());
+                Ok(())
+            }
+        }
+        impl PrivilegeManager for DnsMock {
+            fn is_elevated(&self) -> bool {
+                true
+            }
+            fn dpapi_encrypt(&self, plaintext: &str) -> Result<String, WinMutateError> {
+                Ok(plaintext.to_string())
+            }
+            fn dpapi_decrypt(&self, ciphertext_b64: &str) -> Result<String, WinMutateError> {
+                Ok(ciphertext_b64.to_string())
+            }
+            fn install_autostart_task(&self, _exe_path: &Path) -> Result<(), WinMutateError> {
+                Ok(())
+            }
+            fn remove_autostart_task(&self) -> Result<(), WinMutateError> {
+                Ok(())
+            }
+            fn is_autostart_installed(&self) -> bool {
+                false
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "dping_dns_override_{}_{}",
+            std::process::id(),
+            current_epoch_s()
+        ));
+        let paths = crate::storage::resolve_data_paths(&root);
+        let mock = DnsMock {
+            current_dns: Arc::new(Mutex::new(vec!["192.168.100.1".to_string()])),
+            ..Default::default()
+        };
+
+        let mut engine = DpingEngine::new(
+            AppConfig::default(),
+            paths.clone(),
+            mock.clone(),
+            mock.clone(),
+            mock.clone(),
+            mock.clone(),
+            mock.clone(),
+            mock.clone(),
+        );
+        engine.startup_recover().unwrap();
+
+        let msg1 = engine
+            .apply_dns_override(&["9.9.9.9".to_string()])
+            .expect("first apply should succeed");
+        assert!(msg1.contains("9.9.9.9") && msg1.contains("Wi-Fi"));
+        assert_eq!(
+            engine.status_snapshot().active_dns_override,
+            vec!["9.9.9.9".to_string()]
+        );
+
+        // Switching to 1.1.1.1 must preserve original backup `192.168.100.1`.
+        let msg2 = engine
+            .apply_dns_override(&["1.1.1.1".to_string()])
+            .expect("second apply should succeed");
+        assert!(msg2.contains("1.1.1.1"));
+        assert!(paths.snapshot_path.exists());
+
+        let restore_msg = engine.restore_dns_override().expect("restore should succeed");
+        assert!(restore_msg.contains("Wi-Fi"));
+        assert_eq!(
+            *mock.current_dns.lock().unwrap(),
+            vec!["192.168.100.1".to_string()]
+        );
+        assert!(engine.status_snapshot().active_dns_override.is_empty());
+        assert!(engine.status_snapshot().rollback_clean);
+        assert!(!paths.snapshot_path.exists());
+
+        // Reject IPv6 / invalid inputs safely.
+        assert!(engine.apply_dns_override(&["not-an-ip".to_string()]).is_err());
+        assert!(engine.apply_dns_override(&["2606:4700:4700::1111".to_string()]).is_err());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

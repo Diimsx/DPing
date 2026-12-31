@@ -63,6 +63,8 @@ pub enum IpcRequest {
     ToggleAutostart(bool),
     DisableDetectedVpns,
     RestoreDisabledVpns,
+    ApplyDnsOverride { servers: Vec<String> },
+    RestoreDnsOverride,
     ShutdownDaemon,
 }
 
@@ -75,6 +77,7 @@ pub enum IpcResponse {
     TicketSubmitted,
     AutostartUpdated(bool),
     VpnActionResult(String),
+    DnsActionResult(String),
     Error(String),
     Ack,
 }
@@ -866,6 +869,8 @@ mod tests {
             status_headline: "DPing — Game aktif & koneksi stabil".to_string(),
             recommended_actions: Vec::new(),
             vpn_disabled_names: Vec::new(),
+            active_dns_override: Vec::new(),
+            active_dns_interface: None,
             latest_report: None,
         }
     }

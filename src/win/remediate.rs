@@ -7,9 +7,9 @@ use windows::Win32::Foundation::{
     RPC_E_CHANGED_MODE, WIN32_ERROR,
 };
 use windows::Win32::NetworkManagement::IpHelper::{
-    ConvertInterfaceLuidToGuid, ConvertInterfaceNameToLuidW, DNS_INTERFACE_SETTINGS,
-    DNS_INTERFACE_SETTINGS_VERSION1, DNS_SETTING_NAMESERVER, FreeInterfaceDnsSettings,
-    GetInterfaceDnsSettings, SetInterfaceDnsSettings,
+    ConvertInterfaceAliasToLuid, ConvertInterfaceLuidToGuid, ConvertInterfaceNameToLuidW,
+    DNS_INTERFACE_SETTINGS, DNS_INTERFACE_SETTINGS_VERSION1, DNS_SETTING_NAMESERVER,
+    FreeInterfaceDnsSettings, GetInterfaceDnsSettings, SetInterfaceDnsSettings,
 };
 use windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 use windows::Win32::NetworkManagement::WiFi::{
@@ -705,13 +705,18 @@ fn resolve_interface_guid(if_luid_or_name: &str) -> Result<GUID, WinMutateError>
         luid.Value = raw_val;
     } else {
         let w_name = to_wide_null(if_luid_or_name);
-        // SAFETY: Converts Windows interface name/alias into `NET_LUID_LH`.
-        let err = unsafe { ConvertInterfaceNameToLuidW(PCWSTR(w_name.as_ptr()), &mut luid) };
-        if err != WIN32_ERROR(0) {
-            return Err(WinMutateError::NotFound(format!(
-                "could not resolve interface '{if_luid_or_name}': Win32 error {}",
-                err.0
-            )));
+        // SAFETY: Tries friendly alias (e.g. `"Wi-Fi"`) first, then internal name (e.g. `"wireless_32768"`).
+        let alias_err =
+            unsafe { ConvertInterfaceAliasToLuid(PCWSTR(w_name.as_ptr()), &mut luid) };
+        if alias_err != WIN32_ERROR(0) {
+            let err =
+                unsafe { ConvertInterfaceNameToLuidW(PCWSTR(w_name.as_ptr()), &mut luid) };
+            if err != WIN32_ERROR(0) {
+                return Err(WinMutateError::NotFound(format!(
+                    "could not resolve interface '{if_luid_or_name}': Win32 error {}",
+                    err.0
+                )));
+            }
         }
     }
 

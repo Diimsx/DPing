@@ -9,6 +9,8 @@ use super::theme;
 pub(crate) enum ChecksAction {
     None,
     BenchmarkDns,
+    ApplyDns(Vec<String>),
+    RestoreDns,
     MeasureBufferbloatIdle,
     MeasureBufferbloatLoaded,
     CheckWarp,
@@ -128,7 +130,7 @@ pub(crate) fn render(ui: &mut egui::Ui, state: &DpingUiState) -> ChecksAction {
 
     theme::section_divider(ui);
 
-    // 2. DNS benchmark.
+    // 2. DNS benchmark + ON/OFF apply to active Wi-Fi/network adapter.
     ui.horizontal(|ui| {
         theme::section_header(
             ui,
@@ -158,6 +160,85 @@ pub(crate) fn render(ui: &mut egui::Ui, state: &DpingUiState) -> ChecksAction {
     });
     ui.add_space(theme::SP_SM);
 
+    let is_limited = state
+        .status
+        .as_ref()
+        .is_some_and(|s| s.mode == EngineMode::LimitedUserMode);
+    let active_dns = state
+        .status
+        .as_ref()
+        .map(|s| s.active_dns_override.clone())
+        .unwrap_or_default();
+    let active_iface = state
+        .status
+        .as_ref()
+        .and_then(|s| s.active_dns_interface.clone());
+    let fastest_dns = state
+        .dns_benchmark
+        .iter()
+        .find_map(|(srv, rtt)| rtt.map(|_| srv.clone()));
+
+    // ON/OFF master toggle card for applying fastest DNS to the connected Wi-Fi / adapter.
+    theme::card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        let mut dns_on = !active_dns.is_empty();
+        let can_toggle = !is_limited && (dns_on || fastest_dns.is_some());
+        let toggle_title = if dns_on {
+            match &active_iface {
+                Some(iface) => format!("DNS Kustom Aktif: {} ({iface})", active_dns.join(", ")),
+                None => format!("DNS Kustom Aktif: {}", active_dns.join(", ")),
+            }
+        } else if let Some(best) = &fastest_dns {
+            format!("Terapkan DNS Tercepat ({best}) ke Wi-Fi")
+        } else {
+            "Terapkan DNS Tercepat ke Wi-Fi".to_string()
+        };
+        let toggle_desc = if is_limited {
+            "Membutuhkan Mode Admin untuk mengubah DNS adapter aktif."
+        } else if !dns_on && fastest_dns.is_none() {
+            "Klik 'Uji DNS' dulu agar DPing tahu server DNS tercepat di jaringan Anda."
+        } else {
+            "Menerapkan DNS ke adapter aktif (Wi-Fi/LAN). Otomatis kembali ke awal saat dimatikan atau DPing keluar."
+        };
+
+        ui.horizontal(|ui| {
+            ui.set_min_height(40.0);
+            let max_text_w = (ui.available_width() - 60.0).max(160.0);
+            ui.allocate_ui_with_layout(
+                egui::vec2(max_text_w, 0.0),
+                egui::Layout::top_down(egui::Align::LEFT),
+                |ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.label(
+                        RichText::new(toggle_title)
+                            .color(if dns_on { theme::OK } else { theme::TEXT })
+                            .size(theme::FS_BODY)
+                            .strong(),
+                    );
+                    ui.label(
+                        RichText::new(toggle_desc)
+                            .color(theme::TEXT_MUTED)
+                            .size(theme::FS_CAPTION),
+                    );
+                },
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_enabled_ui(can_toggle, |ui| {
+                    if theme::toggle_switch(ui, &mut dns_on).changed() {
+                        if dns_on {
+                            if let Some(best) = &fastest_dns {
+                                action = ChecksAction::ApplyDns(vec![best.clone()]);
+                            }
+                        } else {
+                            action = ChecksAction::RestoreDns;
+                        }
+                    }
+                });
+            });
+        });
+    });
+    ui.add_space(theme::SP_SM);
+
     if state.dns_benchmark.is_empty() {
         ui.label(
             RichText::new("Klik 'Uji DNS' untuk membandingkan 1.1.1.1, 9.9.9.9, 8.8.8.8, dan OpenDNS.")
@@ -171,16 +252,17 @@ pub(crate) fn render(ui: &mut egui::Ui, state: &DpingUiState) -> ChecksAction {
             .filter_map(|(_, r)| *r)
             .fold(1.0_f32, f32::max);
         for (idx, (server, rtt)) in state.dns_benchmark.iter().enumerate() {
+            let is_applied = active_dns.iter().any(|s| s == server);
             ui.horizontal(|ui| {
-                ui.set_min_height(26.0);
+                ui.set_min_height(28.0);
                 ui.add_sized(
-                    [130.0, 20.0],
+                    [125.0, 20.0],
                     egui::Label::new(RichText::new(server).color(theme::TEXT)),
                 );
                 let frac = rtt
                     .map(|ms| (ms / max_ms).clamp(0.06, 1.0))
                     .unwrap_or(0.0);
-                let bar_color = if idx == 0 && rtt.is_some() {
+                let bar_color = if is_applied || (idx == 0 && rtt.is_some()) {
                     theme::OK
                 } else if rtt.is_some() {
                     theme::ACCENT
@@ -188,7 +270,7 @@ pub(crate) fn render(ui: &mut egui::Ui, state: &DpingUiState) -> ChecksAction {
                     theme::BORDER_STRONG
                 };
                 let (bar_rect, _) =
-                    ui.allocate_exact_size(egui::vec2(200.0, 8.0), egui::Sense::hover());
+                    ui.allocate_exact_size(egui::vec2(180.0, 8.0), egui::Sense::hover());
                 ui.painter()
                     .rect_filled(bar_rect, 4.0, theme::SURFACE_SUBTLE);
                 if frac > 0.0 {
@@ -200,7 +282,10 @@ pub(crate) fn render(ui: &mut egui::Ui, state: &DpingUiState) -> ChecksAction {
                 }
                 match rtt {
                     Some(ms) => {
-                        ui.label(RichText::new(format!("{ms:.1} ms")).strong());
+                        ui.add_sized(
+                            [60.0, 20.0],
+                            egui::Label::new(RichText::new(format!("{ms:.1} ms")).strong()),
+                        );
                         if idx == 0 {
                             theme::status_pill(ui, theme::OK, "Tercepat");
                         }
@@ -209,6 +294,24 @@ pub(crate) fn render(ui: &mut egui::Ui, state: &DpingUiState) -> ChecksAction {
                         ui.label(RichText::new("Timeout").color(theme::TEXT_MUTED));
                     }
                 }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if is_applied {
+                        theme::status_pill(ui, theme::OK, "Aktif");
+                    } else if rtt.is_some()
+                        && ui
+                            .add_enabled(
+                                !is_limited,
+                                egui::Button::new("Pakai")
+                                    .fill(theme::SURFACE_RAISED)
+                                    .stroke(egui::Stroke::new(1.0, theme::BORDER_STRONG))
+                                    .corner_radius(egui::CornerRadius::same(theme::R_SM))
+                                    .min_size(egui::vec2(58.0, 24.0)),
+                            )
+                            .clicked()
+                    {
+                        action = ChecksAction::ApplyDns(vec![server.clone()]);
+                    }
+                });
             });
         }
     }

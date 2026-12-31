@@ -63,6 +63,11 @@ pub fn format_status_badges(status: &EngineStatusSnapshot) -> StatusBadges {
             "{} VPN/tunnel dijeda — siap dinyalakan kembali",
             status.vpn_disabled_names.len()
         )
+    } else if !status.active_dns_override.is_empty() {
+        format!(
+            "DNS {} aktif — siap dipulihkan",
+            status.active_dns_override.join(", ")
+        )
     } else {
         "Perlu pemeriksaan rollback — ada setelan sistem belum pulih".to_string()
     };
@@ -202,6 +207,7 @@ enum BgResult {
     BufferbloatLoaded(Option<f32>),
     WarpStatus(WarpState),
     VpnAction(Result<String, String>),
+    DnsAction(Result<String, String>),
 }
 
 pub(crate) struct DpingUiState {
@@ -532,8 +538,29 @@ impl DpingUiApp {
                     self.state.toast = Some((err, true));
                     self.trigger_poll();
                 }
+                BgResult::DnsAction(Ok(msg)) => {
+                    self.state.toast = Some((msg, false));
+                    self.trigger_poll();
+                }
+                BgResult::DnsAction(Err(err)) => {
+                    self.state.toast = Some((err, true));
+                    self.trigger_poll();
+                }
             }
         }
+    }
+
+    fn send_dns_command(&self, req: IpcRequest) {
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let res = match send_pipe_request(DPING_PIPE_NAME, &req) {
+                Ok(IpcResponse::DnsActionResult(msg)) => Ok(msg),
+                Ok(IpcResponse::Error(msg)) => Err(msg),
+                Ok(_) => Err("Respons pengaturan DNS tidak valid.".to_string()),
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx.send(BgResult::DnsAction(res));
+        });
     }
 
     fn send_vpn_command(&self, req: IpcRequest) {
@@ -624,6 +651,18 @@ impl DpingUiApp {
         match act {
             checks::ChecksAction::None => {}
             checks::ChecksAction::BenchmarkDns => self.trigger_dns_benchmark(),
+            checks::ChecksAction::ApplyDns(servers) => {
+                self.state.toast = Some((
+                    format!("Menerapkan DNS {} ke adapter aktif...", servers.join(", ")),
+                    false,
+                ));
+                self.send_dns_command(IpcRequest::ApplyDnsOverride { servers });
+            }
+            checks::ChecksAction::RestoreDns => {
+                self.state.toast =
+                    Some(("Mengembalikan DNS ke setelan awal...".to_string(), false));
+                self.send_dns_command(IpcRequest::RestoreDnsOverride);
+            }
             checks::ChecksAction::MeasureBufferbloatIdle => self.trigger_bufferbloat(false),
             checks::ChecksAction::MeasureBufferbloatLoaded => self.trigger_bufferbloat(true),
             checks::ChecksAction::CheckWarp => self.trigger_warp_check(),
@@ -833,7 +872,10 @@ impl DpingUiApp {
                 let badges = format_status_badges(status);
                 let dot_color = if status.rollback_clean {
                     theme::OK
-                } else if status.active_game.is_some() || !status.vpn_disabled_names.is_empty() {
+                } else if status.active_game.is_some()
+                    || !status.vpn_disabled_names.is_empty()
+                    || !status.active_dns_override.is_empty()
+                {
                     theme::INFO
                 } else {
                     theme::WARN
@@ -1114,6 +1156,8 @@ mod tests {
             status_headline: String::new(),
             recommended_actions: Vec::new(),
             vpn_disabled_names: Vec::new(),
+            active_dns_override: Vec::new(),
+            active_dns_interface: None,
             latest_report: None,
         };
         let badges = format_status_badges(&snap);
@@ -1138,6 +1182,8 @@ mod tests {
             status_headline: String::new(),
             recommended_actions: Vec::new(),
             vpn_disabled_names: Vec::new(),
+            active_dns_override: Vec::new(),
+            active_dns_interface: None,
             latest_report: None,
         };
         let active_badges = format_status_badges(&active);
@@ -1163,13 +1209,26 @@ mod tests {
         let vpn_paused = EngineStatusSnapshot {
             active_game: None,
             vpn_disabled_names: vec!["Service: RvControlSvc".to_string()],
-            ..active
+            ..active.clone()
         };
         let vpn_badges = format_status_badges(&vpn_paused);
         assert!(
             vpn_badges.rollback_badge.contains("1 VPN/tunnel dijeda"),
             "expected calm VPN-paused badge, got: {}",
             vpn_badges.rollback_badge
+        );
+
+        let dns_active = EngineStatusSnapshot {
+            active_game: None,
+            active_dns_override: vec!["9.9.9.9".to_string()],
+            active_dns_interface: Some("Wi-Fi".to_string()),
+            ..active
+        };
+        let dns_badges = format_status_badges(&dns_active);
+        assert!(
+            dns_badges.rollback_badge.contains("DNS 9.9.9.9 aktif"),
+            "expected calm DNS-active badge, got: {}",
+            dns_badges.rollback_badge
         );
     }
 

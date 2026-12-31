@@ -309,12 +309,14 @@ fn build_tray_icon(indicator: TrayIndicator) -> Result<Icon, Box<dyn Error>> {
     Ok(Icon::from_rgba(rgba, ICON_SIZE as u32, ICON_SIZE as u32)?)
 }
 
-enum VpnControlCmd {
-    DisableAll,
-    RestoreAll,
+enum EngineControlCmd {
+    DisableVpns,
+    RestoreVpns,
+    ApplyDns(Vec<String>),
+    RestoreDns,
 }
 
-type VpnCmdRequest = (VpnControlCmd, mpsc::Sender<Result<String, String>>);
+type EngineCmdRequest = (EngineControlCmd, mpsc::Sender<Result<String, String>>);
 
 fn initial_status(cfg_elevated: bool) -> EngineStatusSnapshot {
     EngineStatusSnapshot {
@@ -333,6 +335,8 @@ fn initial_status(cfg_elevated: bool) -> EngineStatusSnapshot {
         status_headline: tray_tooltip(TrayIndicator::IdleGray).to_string(),
         recommended_actions: Vec::new(),
         vpn_disabled_names: Vec::new(),
+        active_dns_override: Vec::new(),
+        active_dns_interface: None,
         latest_report: None,
     }
 }
@@ -356,8 +360,8 @@ pub fn run_tray_daemon(data_paths: DataPaths) -> Result<(), Box<dyn Error>> {
     let pending_cfg: Arc<Mutex<Option<AppConfig>>> = Arc::new(Mutex::new(None));
     let shared_status = Arc::new(Mutex::new(initial_status(elevated)));
     let shutdown_flag = Arc::new(AtomicBool::new(false));
-    let (vpn_tx, vpn_rx) = mpsc::channel::<VpnCmdRequest>();
-    let ipc_vpn_tx = Arc::new(Mutex::new(vpn_tx));
+    let (ctrl_tx, ctrl_rx) = mpsc::channel::<EngineCmdRequest>();
+    let ipc_ctrl_tx = Arc::new(Mutex::new(ctrl_tx));
 
     // Spawn engine worker thread (zero GUI/GPU overhead).
     let engine_cfg = initial_cfg;
@@ -413,10 +417,18 @@ pub fn run_tray_daemon(data_paths: DataPaths) -> Result<(), Box<dyn Error>> {
                     if engine_shutdown.load(Ordering::SeqCst) || SESSION_ENDING.load(Ordering::SeqCst) {
                         break;
                     }
-                    while let Ok((cmd, reply_tx)) = vpn_rx.try_recv() {
+                    while let Ok((cmd, reply_tx)) = ctrl_rx.try_recv() {
                         let result = match cmd {
-                            VpnControlCmd::DisableAll => engine.disable_detected_vpn_tunnels(),
-                            VpnControlCmd::RestoreAll => engine.restore_disabled_vpn_tunnels(),
+                            EngineControlCmd::DisableVpns => {
+                                engine.disable_detected_vpn_tunnels()
+                            }
+                            EngineControlCmd::RestoreVpns => {
+                                engine.restore_disabled_vpn_tunnels()
+                            }
+                            EngineControlCmd::ApplyDns(servers) => {
+                                engine.apply_dns_override(&servers)
+                            }
+                            EngineControlCmd::RestoreDns => engine.restore_dns_override(),
                         };
                         if let Ok(mut guard) = engine_status_out.lock() {
                             *guard = engine.status_snapshot();
@@ -551,12 +563,12 @@ pub fn run_tray_daemon(data_paths: DataPaths) -> Result<(), Box<dyn Error>> {
         }
         IpcRequest::DisableDetectedVpns | IpcRequest::RestoreDisabledVpns => {
             let cmd = if matches!(req, IpcRequest::DisableDetectedVpns) {
-                VpnControlCmd::DisableAll
+                EngineControlCmd::DisableVpns
             } else {
-                VpnControlCmd::RestoreAll
+                EngineControlCmd::RestoreVpns
             };
             let (reply_tx, reply_rx) = mpsc::channel();
-            let send_ok = ipc_vpn_tx
+            let send_ok = ipc_ctrl_tx
                 .lock()
                 .ok()
                 .is_some_and(|tx| tx.send((cmd, reply_tx)).is_ok());
@@ -569,6 +581,36 @@ pub fn run_tray_daemon(data_paths: DataPaths) -> Result<(), Box<dyn Error>> {
                 Err(_) => IpcResponse::Error(
                     "batas waktu pengendalian layanan VPN/tunnel habis".to_string(),
                 ),
+            }
+        }
+        IpcRequest::ApplyDnsOverride { servers } => {
+            let (reply_tx, reply_rx) = mpsc::channel();
+            let send_ok = ipc_ctrl_tx
+                .lock()
+                .ok()
+                .is_some_and(|tx| tx.send((EngineControlCmd::ApplyDns(servers), reply_tx)).is_ok());
+            if !send_ok {
+                return IpcResponse::Error("layanan engine tidak merespons".to_string());
+            }
+            match reply_rx.recv_timeout(Duration::from_secs(15)) {
+                Ok(Ok(msg)) => IpcResponse::DnsActionResult(msg),
+                Ok(Err(err)) => IpcResponse::Error(err),
+                Err(_) => IpcResponse::Error("batas waktu penerapan DNS habis".to_string()),
+            }
+        }
+        IpcRequest::RestoreDnsOverride => {
+            let (reply_tx, reply_rx) = mpsc::channel();
+            let send_ok = ipc_ctrl_tx
+                .lock()
+                .ok()
+                .is_some_and(|tx| tx.send((EngineControlCmd::RestoreDns, reply_tx)).is_ok());
+            if !send_ok {
+                return IpcResponse::Error("layanan engine tidak merespons".to_string());
+            }
+            match reply_rx.recv_timeout(Duration::from_secs(15)) {
+                Ok(Ok(msg)) => IpcResponse::DnsActionResult(msg),
+                Ok(Err(err)) => IpcResponse::Error(err),
+                Err(_) => IpcResponse::Error("batas waktu pemulihan DNS habis".to_string()),
             }
         }
         IpcRequest::ShutdownDaemon => IpcResponse::Ack,
