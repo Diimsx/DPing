@@ -47,8 +47,14 @@ pub struct AdminLogConfig {
     pub endpoint_url: String,
 }
 
+pub const DEFAULT_GITHUB_RELEASE_REPO: &str = "Diimsx/DPing";
+
 fn default_true() -> bool {
     true
+}
+
+fn default_release_repo() -> String {
+    DEFAULT_GITHUB_RELEASE_REPO.to_string()
 }
 
 /// Root persisted DPing configuration.
@@ -62,35 +68,52 @@ pub struct AppConfig {
     pub auto_pause_wifi_scan: bool,
     pub ai: AiConfig,
     pub admin_log: AdminLogConfig,
+    #[serde(default = "default_release_repo")]
     pub github_release_repo: String,
+}
+
+/// Returns the built-in catalog of popular multiplayer games so users can enable them in 1 click.
+pub fn builtin_game_catalog() -> Vec<GameEntry> {
+    let item = |id: &str, name: &str, exe: &str, launcher: Option<&str>, enabled: bool| GameEntry {
+        id: id.to_string(),
+        display_name: name.to_string(),
+        exe_name: exe.to_string(),
+        owned_by_launcher: launcher.map(str::to_string),
+        enabled,
+    };
+    vec![
+        item("valorant", "Valorant", "VALORANT-Win64-Shipping.exe", Some("RiotClientServices.exe"), true),
+        item("cs2", "Counter-Strike 2", "cs2.exe", Some("steam.exe"), true),
+        item("dota2", "Dota 2", "dota2.exe", Some("steam.exe"), true),
+        item("lol", "League of Legends", "League of Legends.exe", Some("RiotClientServices.exe"), false),
+        item("apex", "Apex Legends", "r5apex.exe", Some("steam.exe"), false),
+        item("fortnite", "Fortnite", "FortniteClient-Win64-Shipping.exe", Some("EpicGamesLauncher.exe"), false),
+        item("pubg", "PUBG: Battlegrounds", "TslGame.exe", Some("steam.exe"), false),
+        item("ow2", "Overwatch 2", "Overwatch.exe", Some("Battle.net.exe"), false),
+        item("rust", "Rust", "RustClient.exe", Some("steam.exe"), false),
+        item("rocketleague", "Rocket League", "RocketLeague.exe", Some("EpicGamesLauncher.exe"), false),
+        item("rainbowsix", "Rainbow Six Siege", "RainbowSix.exe", Some("upc.exe"), false),
+        item("deadbydaylight", "Dead by Daylight", "DeadByDaylight-Win64-Shipping.exe", Some("steam.exe"), false),
+        item("hunt", "Hunt: Showdown", "HuntGame.exe", Some("steam.exe"), false),
+        item("genshin", "Genshin Impact", "GenshinImpact.exe", Some("launcher.exe"), false),
+        item("roblox", "Roblox", "RobloxPlayerBeta.exe", None, false),
+        item("minecraft", "Minecraft (Java)", "javaw.exe", Some("MinecraftLauncher.exe"), false),
+        item("zomboid", "Project Zomboid", "ProjectZomboid64.exe", Some("steam.exe"), false),
+        item("wot", "World of Tanks", "WorldOfTanks.exe", Some("wgc.exe"), false),
+        item("bodycam", "Bodycam", "Bodycam-Win64-Shipping.exe", Some("steam.exe"), false),
+        item("csgo", "CS:GO Legacy", "csgo.exe", Some("steam.exe"), false),
+        item("maplestory", "MapleStory", "MapleStory.exe", Some("NexonLauncher.exe"), false),
+        item("warthunder", "War Thunder", "aces.exe", Some("steam.exe"), false),
+    ]
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            games: vec![
-                GameEntry {
-                    id: "valorant".to_string(),
-                    display_name: "Valorant".to_string(),
-                    exe_name: "VALORANT-Win64-Shipping.exe".to_string(),
-                    owned_by_launcher: Some("RiotClientServices.exe".to_string()),
-                    enabled: true,
-                },
-                GameEntry {
-                    id: "cs2".to_string(),
-                    display_name: "Counter-Strike 2".to_string(),
-                    exe_name: "cs2.exe".to_string(),
-                    owned_by_launcher: Some("steam.exe".to_string()),
-                    enabled: true,
-                },
-                GameEntry {
-                    id: "dota2".to_string(),
-                    display_name: "Dota 2".to_string(),
-                    exe_name: "dota2.exe".to_string(),
-                    owned_by_launcher: Some("steam.exe".to_string()),
-                    enabled: true,
-                },
-            ],
+            games: builtin_game_catalog()
+                .into_iter()
+                .filter(|g| g.enabled)
+                .collect(),
             strict_safelist: vec![
                 "Discord.exe".to_string(),
                 "obs64.exe".to_string(),
@@ -110,7 +133,7 @@ impl Default for AppConfig {
             auto_pause_wifi_scan: true,
             ai: AiConfig::default(),
             admin_log: AdminLogConfig::default(),
-            github_release_repo: String::new(),
+            github_release_repo: default_release_repo(),
         }
     }
 }
@@ -254,5 +277,37 @@ mod tests {
         let json = serde_json::to_string(&cfg).expect("serialize AppConfig");
         let parsed: AppConfig = serde_json::from_str(&json).expect("deserialize AppConfig");
         assert_eq!(cfg, parsed);
+    }
+
+    #[test]
+    fn test_builtin_game_catalog_unique_and_complete() {
+        let catalog = builtin_game_catalog();
+        assert!(catalog.len() >= 20, "expected >= 20 games, got {}", catalog.len());
+
+        let mut seen = std::collections::HashSet::new();
+        for g in &catalog {
+            assert!(!g.id.trim().is_empty());
+            assert!(!g.display_name.trim().is_empty());
+            assert!(!g.exe_name.trim().is_empty());
+            assert!(seen.insert(g.id.as_str()), "duplicate id: {}", g.id);
+        }
+
+        for required in [
+            "valorant",
+            "cs2",
+            "dota2",
+            "lol",
+            "apex",
+            "fortnite",
+            "roblox",
+            "minecraft",
+            "genshin",
+            "rust",
+        ] {
+            assert!(seen.contains(required), "missing catalog game: {required}");
+        }
+
+        let cfg = AppConfig::default();
+        assert_eq!(cfg.github_release_repo, "Diimsx/DPing");
     }
 }

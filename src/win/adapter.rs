@@ -1016,6 +1016,126 @@ pub fn collect_local_pii_context() -> PiiContext {
     pii
 }
 
+/// Severity grade for local idle-vs-loaded bufferbloat latency increase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BufferbloatGrade {
+    Normal,
+    Moderate,
+    Severe,
+}
+
+/// Classifies the latency delta between idle and loaded ping medians.
+///
+/// Thresholds match standard queue-delay guidance: `<30 ms` Normal, `30..=100 ms` Moderate,
+/// `>100 ms` Severe. Negative deltas are clamped to `0.0 ms` and rounded to 0.1 ms for display.
+pub fn classify_bufferbloat(idle_p50_ms: f32, loaded_p50_ms: f32) -> (BufferbloatGrade, f32) {
+    let raw_delta = (loaded_p50_ms - idle_p50_ms).max(0.0);
+    let rounded = (raw_delta * 10.0).round() / 10.0;
+    let grade = if rounded < 30.0 {
+        BufferbloatGrade::Normal
+    } else if rounded <= 100.0 {
+        BufferbloatGrade::Moderate
+    } else {
+        BufferbloatGrade::Severe
+    };
+    (grade, rounded)
+}
+
+/// Runs a lightweight read-only ICMP burst against `target` and returns its median RTT in ms.
+pub fn measure_burst_p50(target: IpAddr, count: usize) -> Option<f32> {
+    use crate::win::{NetworkProber, WinNetworkProber};
+
+    if count == 0 {
+        return None;
+    }
+    let prober = WinNetworkProber;
+    let mut samples = Vec::with_capacity(count);
+    for i in 0..count {
+        if let Ok(Some(rtt)) = prober.ping_once(target, 900) {
+            if rtt.is_finite() && rtt >= 0.0 {
+                samples.push(rtt);
+            }
+        }
+        if i + 1 < count {
+            std::thread::sleep(Duration::from_millis(150));
+        }
+    }
+    if samples.is_empty() {
+        return None;
+    }
+    samples.sort_by(|a, b| a.total_cmp(b));
+    Some(samples[(samples.len() - 1) / 2])
+}
+
+/// Read-only status of Cloudflare WARP on the local PC.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WarpState {
+    NotInstalled,
+    Connected,
+    Connecting,
+    Disconnected,
+    Disconnecting,
+    Unknown(String),
+}
+
+/// Parses `warp-cli --no-paginate --no-ansi status` output without side effects.
+pub fn parse_warp_status_output(output: &str) -> WarpState {
+    let lower = output.to_ascii_lowercase();
+    if lower.contains("disconnecting") {
+        WarpState::Disconnecting
+    } else if lower.contains("disconnected") {
+        WarpState::Disconnected
+    } else if lower.contains("connecting") {
+        WarpState::Connecting
+    } else if lower.contains("connected") {
+        WarpState::Connected
+    } else {
+        let trimmed = output.trim();
+        WarpState::Unknown(if trimmed.is_empty() {
+            "tanpa keluaran".to_string()
+        } else {
+            trimmed.chars().take(80).collect()
+        })
+    }
+}
+
+/// Detects whether Cloudflare WARP is installed and queries its status read-only (never modifies it).
+pub fn detect_warp_status() -> WarpState {
+    use std::os::windows::process::CommandExt;
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let candidates = [
+        r"C:\Program Files\Cloudflare\Cloudflare WARP\warp-cli.exe",
+        r"C:\Program Files (x86)\Cloudflare\Cloudflare WARP\warp-cli.exe",
+    ];
+    let Some(cli_path) = candidates
+        .iter()
+        .map(PathBuf::from)
+        .find(|p| p.exists())
+    else {
+        return WarpState::NotInstalled;
+    };
+
+    match Command::new(cli_path)
+        .args(["--no-paginate", "--no-ansi", "status"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    {
+        Ok(out) => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            if stdout.trim().is_empty() {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                parse_warp_status_output(&stderr)
+            } else {
+                parse_warp_status_output(&stdout)
+            }
+        }
+        Err(err) => WarpState::Unknown(err.to_string()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1200,6 +1320,40 @@ mod tests {
             "WinDefend",
             "Microsoft Defender Antivirus Service",
             Some("MsMpEng.exe"),
+        ));
+    }
+
+    #[test]
+    fn test_classify_bufferbloat_boundaries_and_negative_delta() {
+        assert_eq!(classify_bufferbloat(10.0, 39.9), (BufferbloatGrade::Normal, 29.9));
+        assert_eq!(classify_bufferbloat(10.0, 40.0), (BufferbloatGrade::Moderate, 30.0));
+        assert_eq!(classify_bufferbloat(10.0, 110.0), (BufferbloatGrade::Moderate, 100.0));
+        assert_eq!(classify_bufferbloat(10.0, 110.1), (BufferbloatGrade::Severe, 100.1));
+        assert_eq!(classify_bufferbloat(25.0, 20.0), (BufferbloatGrade::Normal, 0.0));
+    }
+
+    #[test]
+    fn test_parse_warp_status_output_order_and_cases() {
+        assert_eq!(
+            parse_warp_status_output("Status update: Disconnecting\n"),
+            WarpState::Disconnecting
+        );
+        assert_eq!(
+            parse_warp_status_output("Status update: Disconnected. Reason: Manual"),
+            WarpState::Disconnected
+        );
+        assert_eq!(
+            parse_warp_status_output("status update: connecting"),
+            WarpState::Connecting
+        );
+        assert_eq!(
+            parse_warp_status_output("Status update: Connected\nNetwork: healthy"),
+            WarpState::Connected
+        );
+        assert!(matches!(parse_warp_status_output(""), WarpState::Unknown(_)));
+        assert!(matches!(
+            parse_warp_status_output("something weird"),
+            WarpState::Unknown(_)
         ));
     }
 }

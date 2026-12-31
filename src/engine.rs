@@ -62,6 +62,39 @@ pub struct TimelinePoint {
     pub event_note: Option<String>,
 }
 
+/// Percentile latency summary computed from valid server/anchor timeline samples.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LatencyStats {
+    pub samples: usize,
+    pub p50_ms: Option<f32>,
+    pub p95_ms: Option<f32>,
+    pub p99_ms: Option<f32>,
+}
+
+/// Computes nearest-rank p50/p95/p99 latency stats, ignoring missing, NaN, infinite, or negative values.
+pub fn compute_latency_stats(timeline: &[TimelinePoint]) -> LatencyStats {
+    let mut vals: Vec<f32> = timeline
+        .iter()
+        .filter_map(|p| p.anchor_rtt_ms.filter(|v| v.is_finite() && *v >= 0.0))
+        .collect();
+    if vals.is_empty() {
+        return LatencyStats::default();
+    }
+    vals.sort_by(|a, b| a.total_cmp(b));
+    let n = vals.len();
+    let pick = |pct: f64| -> f32 {
+        let rank = (pct * n as f64).ceil() as usize;
+        let idx = rank.saturating_sub(1).min(n - 1);
+        vals[idx]
+    };
+    LatencyStats {
+        samples: n,
+        p50_ms: Some(pick(0.50)),
+        p95_ms: Some(pick(0.95)),
+        p99_ms: Some(pick(0.99)),
+    }
+}
+
 /// Aggregated report for a completed or active gaming session.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionReport {
@@ -75,6 +108,8 @@ pub struct SessionReport {
     pub rollback_verified: bool,
     #[serde(default)]
     pub recommended_actions: Vec<String>,
+    #[serde(default)]
+    pub latency_stats: LatencyStats,
     pub unknown_issue_ticket: Option<UnknownIssueTicket>,
     pub latest_bundle: Option<SanitizedBundle>,
 }
@@ -167,6 +202,7 @@ impl ActiveSessionState {
             game_name: self.game.display_name.clone(),
             started_at_epoch_s: self.started_at_epoch_s,
             ended_at_epoch_s,
+            latency_stats: compute_latency_stats(&self.timeline),
             timeline: self.timeline.clone(),
             actions_taken: self.actions_taken.clone(),
             recommended_actions: self.recommended_actions.clone(),
@@ -3686,5 +3722,73 @@ mod tests {
         assert!(!paths.snapshot_path.exists());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_compute_latency_stats_percentiles_and_invalid_values() {
+        let empty = compute_latency_stats(&[]);
+        assert_eq!(empty.samples, 0);
+        assert_eq!(empty.p50_ms, None);
+        assert_eq!(empty.p95_ms, None);
+        assert_eq!(empty.p99_ms, None);
+
+        let invalid = vec![
+            TimelinePoint {
+                timestamp_ms: 1,
+                anchor_rtt_ms: None,
+                gateway_rtt_ms: Some(2.0),
+                jitter_ms: 0.0,
+                loss_pct: 0.0,
+                event_note: None,
+            },
+            TimelinePoint {
+                timestamp_ms: 2,
+                anchor_rtt_ms: Some(f32::NAN),
+                gateway_rtt_ms: None,
+                jitter_ms: 0.0,
+                loss_pct: 0.0,
+                event_note: None,
+            },
+            TimelinePoint {
+                timestamp_ms: 3,
+                anchor_rtt_ms: Some(-5.0),
+                gateway_rtt_ms: None,
+                jitter_ms: 0.0,
+                loss_pct: 0.0,
+                event_note: None,
+            },
+        ];
+        assert_eq!(compute_latency_stats(&invalid).samples, 0);
+
+        let single = vec![TimelinePoint {
+            timestamp_ms: 10,
+            anchor_rtt_ms: Some(27.5),
+            gateway_rtt_ms: None,
+            jitter_ms: 0.0,
+            loss_pct: 0.0,
+            event_note: None,
+        }];
+        let s = compute_latency_stats(&single);
+        assert_eq!(s.samples, 1);
+        assert_eq!(s.p50_ms, Some(27.5));
+        assert_eq!(s.p95_ms, Some(27.5));
+        assert_eq!(s.p99_ms, Some(27.5));
+
+        let mut hundred = Vec::new();
+        for i in 1..=100 {
+            hundred.push(TimelinePoint {
+                timestamp_ms: i as u64,
+                anchor_rtt_ms: Some(i as f32),
+                gateway_rtt_ms: None,
+                jitter_ms: 0.0,
+                loss_pct: 0.0,
+                event_note: None,
+            });
+        }
+        let h = compute_latency_stats(&hundred);
+        assert_eq!(h.samples, 100);
+        assert_eq!(h.p50_ms, Some(50.0));
+        assert_eq!(h.p95_ms, Some(95.0));
+        assert_eq!(h.p99_ms, Some(99.0));
     }
 }

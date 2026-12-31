@@ -51,21 +51,60 @@ fn is_dir_writable(dir: &Path) -> bool {
     }
 }
 
-fn fallback_local_appdata_dir() -> PathBuf {
-    std::env::var_os("LOCALAPPDATA")
-        .filter(|v| !v.is_empty())
-        .map(|v| PathBuf::from(v).join("DPing"))
-        .unwrap_or_else(|| std::env::temp_dir().join("DPing"))
+fn normalize_dir_for_prefix(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('/', "\\");
+    raw.trim_end_matches('\\').to_ascii_lowercase()
 }
 
-/// Resolves DPing's data directory, preferring `<portable_root>\data` when writable
-/// (keeping data on `D:` when run portably) and falling back to `%LOCALAPPDATA%\DPing`.
-pub fn resolve_data_paths(portable_root: &Path) -> DataPaths {
-    let portable_data = portable_root.join("data");
-    let base_dir = if is_dir_writable(&portable_data) {
-        portable_data
+/// Returns `true` when `path` is equal to or inside `%ProgramFiles%` or `%ProgramFiles(x86)%`.
+pub fn is_under_program_files(path: &Path, pf: Option<&Path>, pf_x86: Option<&Path>) -> bool {
+    let candidate = normalize_dir_for_prefix(path);
+    if candidate.is_empty() {
+        return false;
+    }
+    for root in [pf, pf_x86].into_iter().flatten() {
+        let base = normalize_dir_for_prefix(root);
+        if base.is_empty() {
+            continue;
+        }
+        if candidate == base {
+            return true;
+        }
+        if let Some(rest) = candidate.strip_prefix(&base) {
+            if rest.starts_with('\\') {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Resolves DPing's data directory using explicit environment directories (unit-testable).
+///
+/// Installs under `Program Files` always share `%LOCALAPPDATA%\DPing` so an elevated daemon
+/// and an unprivileged UI never split `config.json`, `snapshot.json`, or logs.
+pub fn resolve_data_paths_with_env(
+    portable_root: &Path,
+    pf: Option<&Path>,
+    pf_x86: Option<&Path>,
+    local_appdata: Option<&Path>,
+) -> DataPaths {
+    let fallback = || {
+        local_appdata
+            .filter(|v| !v.as_os_str().is_empty())
+            .map(|v| v.join("DPing"))
+            .unwrap_or_else(|| std::env::temp_dir().join("DPing"))
+    };
+
+    let base_dir = if is_under_program_files(portable_root, pf, pf_x86) {
+        fallback()
     } else {
-        fallback_local_appdata_dir()
+        let portable_data = portable_root.join("data");
+        if is_dir_writable(&portable_data) {
+            portable_data
+        } else {
+            fallback()
+        }
     };
 
     DataPaths {
@@ -74,6 +113,20 @@ pub fn resolve_data_paths(portable_root: &Path) -> DataPaths {
         logs_dir: base_dir.join("logs"),
         base_dir,
     }
+}
+
+/// Resolves DPing's data directory, preferring `<portable_root>\data` when writable outside
+/// `Program Files`, and falling back to `%LOCALAPPDATA%\DPing`.
+pub fn resolve_data_paths(portable_root: &Path) -> DataPaths {
+    let pf = std::env::var_os("ProgramFiles").map(PathBuf::from);
+    let pf_x86 = std::env::var_os("ProgramFiles(x86)").map(PathBuf::from);
+    let local_appdata = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    resolve_data_paths_with_env(
+        portable_root,
+        pf.as_deref(),
+        pf_x86.as_deref(),
+        local_appdata.as_deref(),
+    )
 }
 
 fn to_wide_null(path: &Path) -> Vec<u16> {
@@ -265,5 +318,45 @@ mod tests {
         assert_eq!(paths.base_dir.file_name().and_then(|s| s.to_str()), Some("DPing"));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_is_under_program_files_respects_boundaries_and_case() {
+        let pf = Path::new(r"C:\Program Files");
+        let pf86 = Path::new(r"C:\Program Files (x86)");
+        assert!(is_under_program_files(
+            Path::new(r"C:\Program Files\DPing"),
+            Some(pf),
+            Some(pf86),
+        ));
+        assert!(is_under_program_files(
+            Path::new(r"c:\program files (x86)\DPing\"),
+            Some(pf),
+            Some(pf86),
+        ));
+        assert!(is_under_program_files(
+            Path::new(r"C:\Program Files"),
+            Some(pf),
+            Some(pf86),
+        ));
+        assert!(!is_under_program_files(
+            Path::new(r"C:\Program Files Extra\DPing"),
+            Some(pf),
+            Some(pf86),
+        ));
+        assert!(!is_under_program_files(
+            Path::new(r"D:\Project\DPing"),
+            Some(pf),
+            Some(pf86),
+        ));
+
+        let local = Path::new(r"D:\temp\fake_localappdata");
+        let paths = resolve_data_paths_with_env(
+            Path::new(r"C:\Program Files\DPing"),
+            Some(pf),
+            Some(pf86),
+            Some(local),
+        );
+        assert_eq!(paths.base_dir, local.join("DPing"));
     }
 }
