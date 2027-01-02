@@ -118,11 +118,24 @@ pub(crate) fn render(ui: &mut egui::Ui, state: &mut DpingUiState) -> DashboardAc
     if let Some(banner) = &badges.mode_banner {
         theme::callout_frame(theme::WARN).show(ui, |ui| {
             ui.set_width(ui.available_width());
+            let left_w = (ui.available_width() - 150.0).max(180.0);
             ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.label(RichText::new("Mode Terbatas").color(theme::WARN).strong());
-                    ui.label(RichText::new(banner).color(theme::TEXT_MUTED).size(theme::FS_LABEL));
-                });
+                ui.allocate_ui_with_layout(
+                    egui::vec2(left_w, 0.0),
+                    egui::Layout::top_down(egui::Align::LEFT),
+                    |ui| {
+                        ui.set_width(left_w);
+                        ui.label(RichText::new("Mode Terbatas").color(theme::WARN).strong());
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(banner)
+                                    .color(theme::TEXT_MUTED)
+                                    .size(theme::FS_LABEL),
+                            )
+                            .wrap(),
+                        );
+                    },
+                );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if theme::primary_button(ui, "Aktifkan Admin").clicked() {
                         action = DashboardAction::Elevate;
@@ -147,11 +160,8 @@ pub(crate) fn render(ui: &mut egui::Ui, state: &mut DpingUiState) -> DashboardAc
     };
 
     // 1. Current Status card (mirrors Discord's `Current Game` card).
-    ui.horizontal(|ui| {
-        theme::section_header(ui, "Status Saat Ini", None);
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            theme::status_pill(ui, status_color, pill_text);
-        });
+    theme::section_header_with_right(ui, "Status Saat Ini", None, 130.0, |ui| {
+        theme::status_pill(ui, status_color, pill_text);
     });
     ui.add_space(theme::SP_SM);
 
@@ -368,18 +378,17 @@ pub(crate) fn render(ui: &mut egui::Ui, state: &mut DpingUiState) -> DashboardAc
     theme::section_divider(ui);
 
     // 3. Latency timeline.
-    ui.horizontal(|ui| {
-        theme::section_header(
-            ui,
-            "Riwayat Latensi",
-            Some("Router rumah (hijau) vs server game (biru)."),
-        );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+    theme::section_header_with_right(
+        ui,
+        "Riwayat Latensi",
+        Some("Router rumah (hijau) vs server game (biru)."),
+        120.0,
+        |ui| {
             if theme::secondary_button(ui, "Reset Zoom").clicked() {
                 state.plot_reset_pending = true;
             }
-        });
-    });
+        },
+    );
     ui.add_space(theme::SP_SM);
 
     let current_session_id = status.latest_report.as_ref().map(|r| r.session_id.clone());
@@ -475,7 +484,7 @@ pub(crate) fn render(ui: &mut egui::Ui, state: &mut DpingUiState) -> DashboardAc
 
     if let Some(report) = &status.latest_report {
         ui.add_space(theme::SP_MD);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(
                 RichText::new(format!("Ringkasan Sesi: {}", report.game_name))
                     .color(theme::TEXT)
@@ -483,19 +492,17 @@ pub(crate) fn render(ui: &mut egui::Ui, state: &mut DpingUiState) -> DashboardAc
             );
             if report.latency_stats.samples > 0 {
                 let s = &report.latency_stats;
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(format!(
-                            "{} sampel · p50 {} · p95 {} · p99 {}",
-                            s.samples,
-                            fmt_opt_ms(s.p50_ms),
-                            fmt_opt_ms(s.p95_ms),
-                            fmt_opt_ms(s.p99_ms),
-                        ))
-                        .color(theme::TEXT_MUTED)
-                        .size(theme::FS_LABEL),
-                    );
-                });
+                ui.label(
+                    RichText::new(format!(
+                        "· {} sampel · p50 {} · p95 {} · p99 {}",
+                        s.samples,
+                        fmt_opt_ms(s.p50_ms),
+                        fmt_opt_ms(s.p95_ms),
+                        fmt_opt_ms(s.p99_ms),
+                    ))
+                    .color(theme::TEXT_MUTED)
+                    .size(theme::FS_LABEL),
+                );
             }
         });
         if report.external_fault_detected {
@@ -516,22 +523,21 @@ pub(crate) fn render(ui: &mut egui::Ui, state: &mut DpingUiState) -> DashboardAc
     theme::section_divider(ui);
 
     // 3b. Active network/bandwidth apps (ETW bytes/sec in Admin game sessions, or live TCP count).
-    ui.horizontal(|ui| {
-        theme::section_header(
-            ui,
-            "Aplikasi Jaringan Aktif",
-            Some(if !status.top_bandwidth_apps.is_empty() {
-                "Pemakaian upload/download real-time (ETW) di luar game & safelist."
-            } else {
-                "Aplikasi non-safelist dengan koneksi TCP aktif terbanyak saat ini."
-            }),
-        );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+    theme::section_header_with_right(
+        ui,
+        "Aplikasi Jaringan Aktif",
+        Some(if !status.top_bandwidth_apps.is_empty() {
+            "Pemakaian upload/download real-time (ETW) di luar game & safelist."
+        } else {
+            "Aplikasi non-safelist dengan koneksi TCP aktif terbanyak saat ini."
+        }),
+        165.0,
+        |ui| {
             if theme::secondary_button(ui, "Atur Safelist & Jeda").clicked() {
                 action = DashboardAction::OpenSafelist;
             }
-        });
-    });
+        },
+    );
     ui.add_space(theme::SP_SM);
     theme::card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());

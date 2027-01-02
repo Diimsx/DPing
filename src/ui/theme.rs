@@ -379,16 +379,26 @@ pub fn setting_toggle_row(
     value: &mut bool,
 ) -> egui::Response {
     let mut toggle_resp = None;
+    let total_w = ui.available_width();
+    let max_text_w = (total_w - 64.0).max(160.0);
     ui.horizontal(|ui| {
-        ui.set_min_height(44.0);
-        let max_text_w = (ui.available_width() - 60.0).max(160.0);
-        ui.allocate_ui(Vec2::new(max_text_w, 42.0), |ui| {
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                ui.label(RichText::new(title).color(TEXT).size(FS_EMPHASIS).strong());
-                ui.label(RichText::new(description).color(TEXT_MUTED).size(FS_LABEL));
-            });
-        });
+        ui.spacing_mut().item_spacing.x = SP_MD;
+        ui.allocate_ui_with_layout(
+            Vec2::new(max_text_w, 0.0),
+            egui::Layout::top_down(egui::Align::LEFT),
+            |ui| {
+                ui.set_width(max_text_w);
+                ui.spacing_mut().item_spacing.y = 3.0;
+                ui.add(
+                    egui::Label::new(RichText::new(title).color(TEXT).size(FS_EMPHASIS).strong())
+                        .wrap(),
+                );
+                ui.add(
+                    egui::Label::new(RichText::new(description).color(TEXT_MUTED).size(FS_LABEL))
+                        .wrap(),
+                );
+            },
+        );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             toggle_resp = Some(toggle_switch(ui, value));
         });
@@ -426,14 +436,19 @@ pub fn related_setting_row(
         .rect_filled(icon_bg, CornerRadius::same(R_MD), SURFACE_HOVER);
     paint_icon(ui.painter(), icon_bg, icon, TEXT);
 
-    ui.painter().text(
+    let text_clip = Rect::from_min_max(
+        Pos2::new(icon_bg.right() + 14.0, rect.top() + 6.0),
+        Pos2::new((rect.right() - 36.0).max(icon_bg.right() + 20.0), rect.bottom() - 6.0),
+    );
+    let text_painter = ui.painter().with_clip_rect(text_clip);
+    text_painter.text(
         Pos2::new(icon_bg.right() + 14.0, rect.center().y - 9.0),
         egui::Align2::LEFT_CENTER,
         title,
         egui::FontId::proportional(FS_EMPHASIS),
         TEXT,
     );
-    ui.painter().text(
+    text_painter.text(
         Pos2::new(icon_bg.right() + 14.0, rect.center().y + 10.0),
         egui::Align2::LEFT_CENTER,
         subtitle,
@@ -521,19 +536,21 @@ pub fn sidebar_sub_item(ui: &mut egui::Ui, label: &str, active: bool) {
 
 /// Compact KPI tile with subtle surface and optional note.
 pub fn metric_cell(ui: &mut egui::Ui, label: &str, value: &str, sub: Option<&str>, width: f32) {
+    let inner_w = (width - SP_MD * 2.0 - 2.0).max(90.0);
     egui::Frame::new()
         .fill(SURFACE)
         .stroke(Stroke::new(1.0, BORDER))
         .corner_radius(CornerRadius::same(R_MD))
         .inner_margin(Margin::symmetric(SP_MD as i8, 10))
         .show(ui, |ui| {
-            ui.set_width((width - SP_MD * 2.0).max(96.0));
+            ui.set_width(inner_w);
+            ui.set_min_height(66.0);
             ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                ui.label(RichText::new(label).color(TEXT_MUTED).size(FS_CAPTION));
-                ui.label(RichText::new(value).color(TEXT).size(19.0).strong());
+                ui.spacing_mut().item_spacing.y = 3.0;
+                ui.add(egui::Label::new(RichText::new(label).color(TEXT_MUTED).size(FS_CAPTION)).wrap());
+                ui.add(egui::Label::new(RichText::new(value).color(TEXT).size(18.0).strong()).truncate());
                 if let Some(note) = sub {
-                    ui.label(RichText::new(note).color(TEXT_DIM).size(FS_CAPTION));
+                    ui.add(egui::Label::new(RichText::new(note).color(TEXT_DIM).size(FS_CAPTION)).truncate());
                 }
             });
         });
@@ -563,9 +580,35 @@ pub fn secondary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
 pub fn section_header(ui: &mut egui::Ui, title: &str, subtitle: Option<&str>) {
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 3.0;
-        ui.label(RichText::new(title).color(TEXT).size(FS_HEADING).strong());
+        ui.add(egui::Label::new(RichText::new(title).color(TEXT).size(FS_HEADING).strong()).wrap());
         if let Some(sub) = subtitle {
-            ui.label(RichText::new(sub).color(TEXT_MUTED).size(FS_LABEL));
+            ui.add(egui::Label::new(RichText::new(sub).color(TEXT_MUTED).size(FS_LABEL)).wrap());
         }
+    });
+}
+
+/// Section header with a right-aligned action control, reserving width so text never overlaps.
+pub fn section_header_with_right(
+    ui: &mut egui::Ui,
+    title: &str,
+    subtitle: Option<&str>,
+    right_reserve_w: f32,
+    add_right: impl FnOnce(&mut egui::Ui),
+) {
+    let total_w = ui.available_width();
+    let left_w = (total_w - right_reserve_w - SP_MD).max(180.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = SP_MD;
+        ui.allocate_ui_with_layout(
+            Vec2::new(left_w, 0.0),
+            egui::Layout::top_down(egui::Align::LEFT),
+            |ui| {
+                ui.set_width(left_w);
+                section_header(ui, title, subtitle);
+            },
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+            add_right(ui);
+        });
     });
 }

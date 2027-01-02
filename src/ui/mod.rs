@@ -242,6 +242,9 @@ pub(crate) struct DpingUiState {
     pub chat_history: Vec<ChatTurn>,
     pub chat_input: String,
     pub chat_loading: bool,
+    pub ai_auto_apply: bool,
+    pub pending_ai_auto_apply: bool,
+    pub pending_ai_apply_best_dns: bool,
     pub game_search: String,
     pub new_game_name: String,
     pub new_game_exe: String,
@@ -314,6 +317,9 @@ impl DpingUiApp {
                 chat_history: Vec::new(),
                 chat_input: String::new(),
                 chat_loading: false,
+                ai_auto_apply: false,
+                pending_ai_auto_apply: false,
+                pending_ai_apply_best_dns: false,
                 game_search: String::new(),
                 new_game_name: String::new(),
                 new_game_exe: String::new(),
@@ -558,8 +564,33 @@ impl DpingUiApp {
                 }
                 BgResult::DnsBenchResult(results) => {
                     self.state.dns_benchmark_loading = false;
+                    let best_opt = results.iter().find_map(|(srv, rtt)| rtt.map(|_| srv.clone()));
                     self.state.dns_benchmark = results;
                     self.state.toast = Some(("Benchmark DNS selesai.".to_string(), false));
+                    if self.state.pending_ai_apply_best_dns {
+                        self.state.pending_ai_apply_best_dns = false;
+                        if let Some(best) = best_opt {
+                            let is_limited = self
+                                .state
+                                .status
+                                .as_ref()
+                                .is_some_and(|s| s.mode == EngineMode::LimitedUserMode);
+                            if !is_limited {
+                                self.send_dns_command(IpcRequest::ApplyDnsOverride {
+                                    servers: vec![best.clone()],
+                                });
+                                self.state.chat_history.push(ChatTurn {
+                                    role: "assistant".to_string(),
+                                    content: format!("AI Agent menerapkan DNS tercepat ({best}) ke adapter aktif dengan backup otomatis."),
+                                });
+                            } else {
+                                self.state.chat_history.push(ChatTurn {
+                                    role: "assistant".to_string(),
+                                    content: format!("DNS tercepat ditemukan: {best}. Aktifkan Mode Admin agar DPing bisa menerapkannya otomatis."),
+                                });
+                            }
+                        }
+                    }
                 }
                 BgResult::BufferbloatIdle(res) => {
                     self.state.bb_idle_loading = false;
@@ -659,13 +690,28 @@ impl DpingUiApp {
                 }
                 BgResult::ChatReply(Ok(reply)) => {
                     self.state.chat_loading = false;
+                    let (_, actions) = assistant::parse_ai_actions(&reply);
+                    let should_apply = self.state.pending_ai_auto_apply;
+                    self.state.pending_ai_auto_apply = false;
                     self.state.chat_history.push(ChatTurn {
                         role: "assistant".to_string(),
                         content: reply,
                     });
+                    if should_apply && !actions.is_empty() {
+                        let mut applied = Vec::new();
+                        for act in actions {
+                            self.execute_ai_agent_action(act);
+                            applied.push(act.label());
+                        }
+                        self.state.chat_history.push(ChatTurn {
+                            role: "assistant".to_string(),
+                            content: format!("Aksi aman dijalankan otomatis: {}.", applied.join(", ")),
+                        });
+                    }
                 }
                 BgResult::ChatReply(Err(err)) => {
                     self.state.chat_loading = false;
+                    self.state.pending_ai_auto_apply = false;
                     self.state.chat_history.push(ChatTurn {
                         role: "assistant".to_string(),
                         content: format!("Maaf, belum bisa menjawab: {err}"),
@@ -675,7 +721,75 @@ impl DpingUiApp {
         }
     }
 
+    fn execute_ai_agent_action(&mut self, act: assistant::AiAgentAction) {
+        let is_limited = self
+            .state
+            .status
+            .as_ref()
+            .is_some_and(|s| s.mode == EngineMode::LimitedUserMode);
+        match act {
+            assistant::AiAgentAction::BenchmarkDns => {
+                self.trigger_dns_benchmark();
+            }
+            assistant::AiAgentAction::ApplyBestDns => {
+                if let Some(best) = self
+                    .state
+                    .dns_benchmark
+                    .iter()
+                    .find_map(|(srv, rtt)| rtt.map(|_| srv.clone()))
+                {
+                    if !is_limited {
+                        self.send_dns_command(IpcRequest::ApplyDnsOverride {
+                            servers: vec![best],
+                        });
+                    } else {
+                        self.state.toast = Some((
+                            "Aktifkan Mode Admin agar AI Agent dapat menerapkan DNS otomatis.".to_string(),
+                            true,
+                        ));
+                    }
+                } else {
+                    self.state.pending_ai_apply_best_dns = true;
+                    self.trigger_dns_benchmark();
+                }
+            }
+            assistant::AiAgentAction::DisableVpns => {
+                if !is_limited {
+                    self.send_vpn_command(IpcRequest::DisableDetectedVpns);
+                } else {
+                    self.state.toast = Some((
+                        "Aktifkan Mode Admin untuk mematikan layanan VPN/tunnel.".to_string(),
+                        true,
+                    ));
+                }
+            }
+            assistant::AiAgentAction::EnableFocusMode => {
+                self.state.config.auto_focus_mode = true;
+                self.send_config_update(self.state.config.clone());
+                self.state.toast = Some((
+                    "Mode Fokus Game Otomatis diaktifkan.".to_string(),
+                    false,
+                ));
+            }
+            assistant::AiAgentAction::EnableWifiScanPause => {
+                self.state.config.auto_pause_wifi_scan = true;
+                self.send_config_update(self.state.config.clone());
+                self.state.toast = Some((
+                    "Jeda otomatis background scan Wi-Fi diaktifkan.".to_string(),
+                    false,
+                ));
+            }
+            assistant::AiAgentAction::TestWarpAb => {
+                self.trigger_warp_ab();
+            }
+        }
+    }
+
     fn send_chat_message(&mut self, text: String) {
+        self.send_chat_message_with_mode(text, false);
+    }
+
+    fn send_chat_message_with_mode(&mut self, text: String, auto_apply: bool) {
         if self.state.chat_loading {
             return;
         }
@@ -685,13 +799,41 @@ impl DpingUiApp {
             content: text.clone(),
         });
         self.state.chat_loading = true;
+        self.state.pending_ai_auto_apply = auto_apply;
+
+        // Attach live local telemetry snapshot (zero PII) so the AI Agent diagnoses accurately.
+        let mut live_notes = Vec::new();
+        if let Some(rssi) = &self.state.wifi_rssi {
+            live_notes.push(format!(
+                "Wi-Fi: {} ch {:?} sinyal {:?}% RSSI {:?} dBm",
+                rssi.band_label, rssi.channel, rssi.signal_percent, rssi.rssi_dbm
+            ));
+        }
+        if !self.state.active_net_apps.is_empty() {
+            let summary: Vec<String> = self
+                .state
+                .active_net_apps
+                .iter()
+                .take(5)
+                .map(|a| format!("{}({} TCP)", a.exe_name, a.tcp_connections))
+                .collect();
+            live_notes.push(format!("App TCP aktif: {}", summary.join(", ")));
+        }
+        live_notes.push(format!(
+            "Opsi DPing: auto_pause_wifi_scan={}, auto_focus_mode={}, keep_warp_enabled={}",
+            self.state.config.auto_pause_wifi_scan,
+            self.state.config.auto_focus_mode,
+            self.state.config.keep_warp_enabled
+        ));
+        let enriched_msg = format!("{text}\n\n[Data live tersanitasi]\n{}", live_notes.join("\n"));
+
         let tx = self.tx.clone();
         thread::spawn(move || {
             let res = match send_pipe_request(
                 DPING_PIPE_NAME,
                 &IpcRequest::SendChatMessage {
                     history: prior,
-                    message: text,
+                    message: enriched_msg,
                 },
             ) {
                 Ok(IpcResponse::ChatReply(reply)) => Ok(reply),
@@ -1354,7 +1496,16 @@ impl DpingUiApp {
             }
             SettingsPage::Assistant => match assistant::render(ui, &mut self.state) {
                 assistant::AssistantAction::None => {}
-                assistant::AssistantAction::SendMessage(text) => self.send_chat_message(text),
+                assistant::AssistantAction::SendMessage { text, auto_apply } => {
+                    self.send_chat_message_with_mode(text, auto_apply);
+                }
+                assistant::AssistantAction::ExecuteAction(act) => {
+                    self.execute_ai_agent_action(act);
+                    self.state.chat_history.push(ChatTurn {
+                        role: "assistant".to_string(),
+                        content: format!("Menjalankan aksi aman: {}.", act.label()),
+                    });
+                }
                 assistant::AssistantAction::ClearChat => self.state.chat_history.clear(),
             },
             SettingsPage::RegisteredGames => {

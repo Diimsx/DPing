@@ -139,13 +139,12 @@ pub(crate) fn render(ui: &mut egui::Ui, state: &DpingUiState) -> ChecksAction {
     theme::section_divider(ui);
 
     // 2. DNS benchmark + ON/OFF apply to active Wi-Fi/network adapter.
-    ui.horizontal(|ui| {
-        theme::section_header(
-            ui,
-            "Benchmark DNS Lokal",
-            Some("Mengukur kecepatan lookup domain awal/lobby (bukan ping UDP di dalam match)."),
-        );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+    theme::section_header_with_right(
+        ui,
+        "Benchmark DNS Lokal",
+        Some("Mengukur kecepatan lookup domain awal/lobby (bukan ping UDP di dalam match)."),
+        110.0,
+        |ui| {
             let lbl = if state.dns_benchmark_loading {
                 "Menguji..."
             } else {
@@ -158,14 +157,14 @@ pub(crate) fn render(ui: &mut egui::Ui, state: &DpingUiState) -> ChecksAction {
                         .fill(theme::SURFACE_RAISED)
                         .stroke(egui::Stroke::new(1.0, theme::BORDER_STRONG))
                         .corner_radius(egui::CornerRadius::same(theme::R_SM))
-                        .min_size(egui::vec2(0.0, 30.0)),
+                        .min_size(egui::vec2(84.0, 30.0)),
                 )
                 .clicked()
             {
                 action = ChecksAction::BenchmarkDns;
             }
-        });
-    });
+        },
+    );
     ui.add_space(theme::SP_SM);
 
     let is_limited = state
@@ -261,11 +260,12 @@ pub(crate) fn render(ui: &mut egui::Ui, state: &DpingUiState) -> ChecksAction {
             .fold(1.0_f32, f32::max);
         for (idx, (server, rtt)) in state.dns_benchmark.iter().enumerate() {
             let is_applied = active_dns.iter().any(|s| s == server);
+            let bar_w = (ui.available_width() - 370.0).clamp(80.0, 180.0);
             ui.horizontal(|ui| {
-                ui.set_min_height(28.0);
+                ui.set_min_height(30.0);
                 ui.add_sized(
-                    [125.0, 20.0],
-                    egui::Label::new(RichText::new(server).color(theme::TEXT)),
+                    [118.0, 20.0],
+                    egui::Label::new(RichText::new(server).color(theme::TEXT)).truncate(),
                 );
                 let frac = rtt
                     .map(|ms| (ms / max_ms).clamp(0.06, 1.0))
@@ -278,7 +278,7 @@ pub(crate) fn render(ui: &mut egui::Ui, state: &DpingUiState) -> ChecksAction {
                     theme::BORDER_STRONG
                 };
                 let (bar_rect, _) =
-                    ui.allocate_exact_size(egui::vec2(180.0, 8.0), egui::Sense::hover());
+                    ui.allocate_exact_size(egui::vec2(bar_w, 8.0), egui::Sense::hover());
                 ui.painter()
                     .rect_filled(bar_rect, 4.0, theme::SURFACE_SUBTLE);
                 if frac > 0.0 {
@@ -291,7 +291,7 @@ pub(crate) fn render(ui: &mut egui::Ui, state: &DpingUiState) -> ChecksAction {
                 match rtt {
                     Some(ms) => {
                         ui.add_sized(
-                            [60.0, 20.0],
+                            [58.0, 20.0],
                             egui::Label::new(RichText::new(format!("{ms:.1} ms")).strong()),
                         );
                         if idx == 0 {
@@ -313,7 +313,7 @@ pub(crate) fn render(ui: &mut egui::Ui, state: &DpingUiState) -> ChecksAction {
                                     .fill(theme::SURFACE_RAISED)
                                     .stroke(egui::Stroke::new(1.0, theme::BORDER_STRONG))
                                     .corner_radius(egui::CornerRadius::same(theme::R_SM))
-                                    .min_size(egui::vec2(58.0, 24.0)),
+                                    .min_size(egui::vec2(62.0, 24.0)),
                             )
                             .clicked()
                     {
@@ -321,6 +321,7 @@ pub(crate) fn render(ui: &mut egui::Ui, state: &DpingUiState) -> ChecksAction {
                     }
                 });
             });
+            ui.add_space(2.0);
         }
     }
 
@@ -411,13 +412,12 @@ pub(crate) fn render(ui: &mut egui::Ui, state: &DpingUiState) -> ChecksAction {
     theme::section_divider(ui);
 
     // 3. Cloudflare WARP controls + A/B ping comparison (via official warp-cli, zero bundled drivers).
-    ui.horizontal(|ui| {
-        theme::section_header(
-            ui,
-            "Kontrol Cloudflare WARP",
-            Some("Menggunakan warp-cli resmi (tanpa membundel driver VPN ke DPing). Pada sebagian ISP memperbaiki rute, pada sebagian lain menambah ping."),
-        );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+    theme::section_header_with_right(
+        ui,
+        "Kontrol Cloudflare WARP",
+        Some("Menggunakan warp-cli resmi (tanpa membundel driver VPN ke DPing). Pada sebagian ISP memperbaiki rute, pada sebagian lain menambah ping."),
+        115.0,
+        |ui| {
             let lbl = if state.warp_loading {
                 "Memeriksa..."
             } else {
@@ -430,14 +430,14 @@ pub(crate) fn render(ui: &mut egui::Ui, state: &DpingUiState) -> ChecksAction {
                         .fill(theme::SURFACE_RAISED)
                         .stroke(egui::Stroke::new(1.0, theme::BORDER_STRONG))
                         .corner_radius(egui::CornerRadius::same(theme::R_SM))
-                        .min_size(egui::vec2(0.0, 30.0)),
+                        .min_size(egui::vec2(96.0, 30.0)),
                 )
                 .clicked()
             {
                 action = ChecksAction::CheckWarp;
             }
-        });
-    });
+        },
+    );
     ui.add_space(theme::SP_SM);
 
     theme::card_frame().show(ui, |ui| {
@@ -571,18 +571,17 @@ pub(crate) fn render(ui: &mut egui::Ui, state: &DpingUiState) -> ChecksAction {
     theme::section_divider(ui);
 
     // 4. Honest scope guide (beginner-friendly copy + router shortcut).
-    ui.horizontal(|ui| {
-        theme::section_header(
-            ui,
-            "Panduan Singkat",
-            Some("SQM/QoS adalah fitur pengatur antrean di dalam router agar unduhan besar tidak mengganggu paket game. Fitur ini tidak bisa diubah dari Windows."),
-        );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+    theme::section_header_with_right(
+        ui,
+        "Panduan Singkat",
+        Some("SQM/QoS adalah fitur pengatur antrean di dalam router agar unduhan besar tidak mengganggu paket game. Fitur ini tidak bisa diubah dari Windows."),
+        165.0,
+        |ui| {
             if theme::secondary_button(ui, "Buka Halaman Router").clicked() {
                 action = ChecksAction::OpenRouterPage;
             }
-        });
-    });
+        },
+    );
     ui.add_space(theme::SP_SM);
     egui::Grid::new("scope_guide_grid")
         .num_columns(3)

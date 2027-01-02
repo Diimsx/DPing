@@ -20,6 +20,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -120,24 +122,50 @@ jobs:
 
           Get-ChildItem dist | Format-Table Name,Length -AutoSize
 
+      - name: Generate Release Changelog
+        id: changelog
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.ver.outputs.tag }}"
+          $prev = git tag --sort=-v:refname | Where-Object { $_ -ne $tag } | Select-Object -First 1
+          if ($prev) {
+            $commits = git log "$prev..HEAD" --no-merges --pretty=format:"- %s (`%h`)"
+            $rangeText = "Perubahan sejak ``$prev``:"
+          } else {
+            $commits = git log -n 20 --no-merges --pretty=format:"- %s (`%h`)"
+            $rangeText = "Perubahan utama:"
+          }
+          if (-not $commits) {
+            $commits = "- Pembaruan pemeliharaan dan rilis ``$tag``."
+          }
+
+          $notes = @(
+            "## DPing $tag",
+            "",
+            "Pendamping latensi game Windows yang ringan, aman untuk anti-cheat, dan tanpa driver kernel.",
+            "",
+            "### Changelog",
+            $rangeText,
+            $commits,
+            "",
+            "### Unduhan",
+            "- **``DPing-$tag-x64-Setup.exe``** *(Rekomendasi — Wizard NSIS)*: installer interaktif dengan langkah **Next -> Setuju Lisensi -> Pilih Komponen -> Pilih Folder Install -> Jalankan setelah selesai**.",
+            "- **``DPing-$tag-x64.msi``** *(WiX v5 Wizard)*: installer MSI dengan pilihan lisensi dan perubahan direktori (``WixUI_InstallDir``).",
+            "- **``dping-$tag-windows-x64-portable.exe``**: versi portabel tanpa instalasi.",
+            "- **``SHA256SUMS.txt``**: checksum SHA-256 untuk verifikasi file.",
+            "",
+            "### Catatan SmartScreen",
+            "Build open-source ini belum ditandatangani sertifikat code-signing berbayar. Bila Windows menampilkan peringatan SmartScreen, pastikan file diunduh dari halaman Releases resmi ``Diimsx/DPing``, lalu pilih **More info -> Run anyway**."
+          ) -join "`n"
+
+          Set-Content -Path "dist/RELEASE_NOTES.md" -Value $notes -Encoding utf8
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.ver.outputs.tag }}
           name: DPing ${{ steps.ver.outputs.tag }}
-          body: |
-            ## DPing ${{ steps.ver.outputs.tag }}
-
-            Pendamping latensi game Windows yang ringan, aman untuk anti-cheat, dan tanpa driver kernel.
-
-            ### Unduhan
-            - **`DPing-${{ steps.ver.outputs.tag }}-x64-Setup.exe`** *(Rekomendasi — Wizard NSIS)*: installer interaktif dengan langkah **Next → Setuju Lisensi (checkbox) → Pilih Komponen (Shortcut Start Menu/Desktop) → Pilih Folder Install (Browse...) → Jalankan setelah selesai**.
-            - **`DPing-${{ steps.ver.outputs.tag }}-x64.msi`** *(WiX v5 Wizard)*: installer MSI dengan pilihan lisensi dan perubahan direktori (`WixUI_InstallDir`).
-            - **`dping-${{ steps.ver.outputs.tag }}-windows-x64-portable.exe`**: versi portabel tanpa instalasi.
-            - **`SHA256SUMS.txt`**: checksum SHA-256 untuk verifikasi file.
-
-            ### Catatan SmartScreen
-            Build open-source ini belum ditandatangani sertifikat code-signing berbayar. Bila Windows menampilkan peringatan SmartScreen, pastikan file diunduh dari halaman Releases resmi `Diimsx/DPing`, lalu pilih **More info → Run anyway**.
+          body_path: dist/RELEASE_NOTES.md
           files: |
             dist/DPing-${{ steps.ver.outputs.tag }}-x64-Setup.exe
             dist/DPing-${{ steps.ver.outputs.tag }}-x64.msi
