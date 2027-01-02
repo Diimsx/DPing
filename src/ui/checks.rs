@@ -1,7 +1,9 @@
 use eframe::egui::{self, RichText};
 
 use crate::engine::EngineMode;
-use crate::win::adapter::{BufferbloatGrade, WarpState, classify_bufferbloat};
+use crate::win::adapter::{
+    AbBenchResult, BufferbloatGrade, WarpState, classify_bufferbloat,
+};
 
 use super::DpingUiState;
 use super::theme;
@@ -13,7 +15,12 @@ pub(crate) enum ChecksAction {
     RestoreDns,
     MeasureBufferbloatIdle,
     MeasureBufferbloatLoaded,
+    MeasureConnAbA,
+    MeasureConnAbB,
     CheckWarp,
+    ToggleWarp(bool),
+    OpenWarpDownload,
+    RunWarpAbTest,
     OpenRouterPage,
     DisableVpns,
     RestoreVpns,
@@ -319,12 +326,96 @@ pub(crate) fn render(ui: &mut egui::Ui, state: &DpingUiState) -> ChecksAction {
 
     theme::section_divider(ui);
 
-    // 3. Read-only Cloudflare WARP status.
+    // 2b. Guided 30-second A/B Connection Benchmark (e.g. Wi-Fi vs LAN/Hotspot).
+    theme::section_header(
+        ui,
+        "Uji A/B Koneksi (30 detik)",
+        Some("Bandingkan stabilitas Koneksi A (15 dtk, mis. Wi-Fi) vs Koneksi B (15 dtk, mis. LAN atau Hotspot HP) ke target 1.1.1.1."),
+    );
+    ui.add_space(theme::SP_SM);
+    theme::card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        let busy = state.conn_ab_loading.is_some();
+        ui.horizontal_wrapped(|ui| {
+            let lbl_a = if state.conn_ab_loading == Some(false) {
+                "Mengukur A (~15 dtk)..."
+            } else {
+                "1. Ukur Koneksi A (15 dtk)"
+            };
+            let lbl_b = if state.conn_ab_loading == Some(true) {
+                "Mengukur B (~15 dtk)..."
+            } else {
+                "2. Ukur Koneksi B (15 dtk)"
+            };
+            if ui
+                .add_enabled(
+                    !busy,
+                    egui::Button::new(RichText::new(lbl_a).color(egui::Color32::WHITE).strong())
+                        .fill(theme::ACCENT)
+                        .stroke(egui::Stroke::new(1.0, theme::ACCENT_HOVER))
+                        .corner_radius(egui::CornerRadius::same(theme::R_SM))
+                        .min_size(egui::vec2(0.0, 32.0)),
+                )
+                .clicked()
+            {
+                action = ChecksAction::MeasureConnAbA;
+            }
+            if ui
+                .add_enabled(
+                    !busy,
+                    egui::Button::new(lbl_b)
+                        .fill(theme::SURFACE_RAISED)
+                        .stroke(egui::Stroke::new(1.0, theme::BORDER_STRONG))
+                        .corner_radius(egui::CornerRadius::same(theme::R_SM))
+                        .min_size(egui::vec2(0.0, 30.0)),
+                )
+                .clicked()
+            {
+                action = ChecksAction::MeasureConnAbB;
+            }
+        });
+        if state.conn_ab_a.is_some() || state.conn_ab_b.is_some() {
+            ui.add_space(theme::SP_SM);
+            render_ab_summary_row(ui, "Koneksi A", state.conn_ab_a.as_ref());
+            render_ab_summary_row(ui, "Koneksi B", state.conn_ab_b.as_ref());
+            if let (Some(a), Some(b)) = (&state.conn_ab_a, &state.conn_ab_b) {
+                ui.add_space(theme::SP_XS);
+                let delta = b.avg_ms - a.avg_ms;
+                let (color, verdict) = if b.loss_pct + 0.5 < a.loss_pct || delta <= -3.0 {
+                    (
+                        theme::OK,
+                        format!(
+                            "Koneksi B lebih stabil/cepat (avg {:+.1} ms, loss {:.1}% vs {:.1}%).",
+                            delta, b.loss_pct, a.loss_pct
+                        ),
+                    )
+                } else if a.loss_pct + 0.5 < b.loss_pct || delta >= 3.0 {
+                    (
+                        theme::WARN,
+                        format!(
+                            "Koneksi A lebih baik (B avg {:+.1} ms, loss {:.1}% vs {:.1}%).",
+                            delta, b.loss_pct, a.loss_pct
+                        ),
+                    )
+                } else {
+                    (
+                        theme::INFO,
+                        "Performa Koneksi A dan B hampir sama — jika masih lag, kemungkinan dari rute ISP atau server.".to_string(),
+                    )
+                };
+                ui.label(RichText::new(verdict).color(color).size(theme::FS_LABEL).strong());
+            }
+        }
+    });
+
+    theme::section_divider(ui);
+
+    // 3. Cloudflare WARP controls + A/B ping comparison (via official warp-cli, zero bundled drivers).
     ui.horizontal(|ui| {
         theme::section_header(
             ui,
-            "Status Cloudflare WARP (Read-Only)",
-            Some("Hanya membaca status WARP. Pada sebagian ISP memperbaiki rute, pada sebagian lain menambah latensi."),
+            "Kontrol Cloudflare WARP",
+            Some("Menggunakan warp-cli resmi (tanpa membundel driver VPN ke DPing). Pada sebagian ISP memperbaiki rute, pada sebagian lain menambah ping."),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let lbl = if state.warp_loading {
@@ -334,7 +425,7 @@ pub(crate) fn render(ui: &mut egui::Ui, state: &DpingUiState) -> ChecksAction {
             };
             if ui
                 .add_enabled(
-                    !state.warp_loading,
+                    !state.warp_loading && !state.warp_ab_loading,
                     egui::Button::new(lbl)
                         .fill(theme::SURFACE_RAISED)
                         .stroke(egui::Stroke::new(1.0, theme::BORDER_STRONG))
@@ -349,23 +440,133 @@ pub(crate) fn render(ui: &mut egui::Ui, state: &DpingUiState) -> ChecksAction {
     });
     ui.add_space(theme::SP_SM);
 
-    match &state.warp_state {
-        None => {
+    theme::card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal_wrapped(|ui| {
+            match &state.warp_state {
+                None => {
+                    ui.label(
+                        RichText::new("Belum diperiksa — klik 'Cek Status'.")
+                            .color(theme::TEXT_MUTED)
+                            .size(theme::FS_LABEL),
+                    );
+                }
+                Some(WarpState::NotInstalled) => {
+                    theme::status_pill(ui, theme::TEXT_MUTED, "Tidak terpasang");
+                    if theme::primary_button(ui, "Unduh Cloudflare WARP Resmi").clicked() {
+                        action = ChecksAction::OpenWarpDownload;
+                    }
+                }
+                Some(WarpState::Connected) => {
+                    theme::status_pill(ui, theme::OK, "Terhubung");
+                    if ui
+                        .add_enabled(
+                            !state.warp_loading && !state.warp_ab_loading,
+                            egui::Button::new("Matikan WARP"),
+                        )
+                        .clicked()
+                    {
+                        action = ChecksAction::ToggleWarp(false);
+                    }
+                }
+                Some(WarpState::Connecting) => {
+                    theme::status_pill(ui, theme::WARN, "Menyambungkan");
+                }
+                Some(WarpState::Disconnected) => {
+                    theme::status_pill(ui, theme::TEXT_MUTED, "Terputus");
+                    if ui
+                        .add_enabled(
+                            !state.warp_loading && !state.warp_ab_loading,
+                            egui::Button::new(
+                                RichText::new("Nyalakan WARP")
+                                    .color(egui::Color32::WHITE)
+                                    .strong(),
+                            )
+                            .fill(theme::ACCENT)
+                            .stroke(egui::Stroke::new(1.0, theme::ACCENT_HOVER))
+                            .corner_radius(egui::CornerRadius::same(theme::R_SM))
+                            .min_size(egui::vec2(0.0, 30.0)),
+                        )
+                        .clicked()
+                    {
+                        action = ChecksAction::ToggleWarp(true);
+                    }
+                }
+                Some(WarpState::Disconnecting) => {
+                    theme::status_pill(ui, theme::WARN, "Memutus koneksi");
+                }
+                Some(WarpState::Unknown(msg)) => {
+                    theme::status_pill(ui, theme::WARN, &format!("Tidak diketahui: {msg}"));
+                }
+            }
+
+            if matches!(
+                state.warp_state,
+                Some(WarpState::Connected | WarpState::Disconnected)
+            ) {
+                let ab_lbl = if state.warp_ab_loading {
+                    "Menguji Tanpa vs Pakai WARP..."
+                } else {
+                    "Uji A/B Ping: Tanpa vs Pakai WARP"
+                };
+                if ui
+                    .add_enabled(
+                        !state.warp_loading && !state.warp_ab_loading,
+                        egui::Button::new(ab_lbl)
+                            .fill(theme::SURFACE_RAISED)
+                            .stroke(egui::Stroke::new(1.0, theme::BORDER_STRONG))
+                            .corner_radius(egui::CornerRadius::same(theme::R_SM))
+                            .min_size(egui::vec2(0.0, 30.0)),
+                    )
+                    .clicked()
+                {
+                    action = ChecksAction::RunWarpAbTest;
+                }
+            }
+        });
+
+        if state.config.keep_warp_enabled {
+            ui.add_space(theme::SP_XS);
             ui.label(
-                RichText::new("Belum diperiksa.")
-                    .color(theme::TEXT_MUTED)
-                    .size(theme::FS_LABEL),
+                RichText::new("Disinkronkan: WARP tidak akan ikut dimatikan oleh tombol 'Matikan Semua VPN/Tunnel'.")
+                    .color(theme::INFO)
+                    .size(theme::FS_CAPTION),
             );
         }
-        Some(WarpState::NotInstalled) => theme::status_pill(ui, theme::TEXT_MUTED, "Tidak terpasang"),
-        Some(WarpState::Connected) => theme::status_pill(ui, theme::INFO, "Terhubung"),
-        Some(WarpState::Connecting) => theme::status_pill(ui, theme::WARN, "Menyambungkan"),
-        Some(WarpState::Disconnected) => theme::status_pill(ui, theme::TEXT_MUTED, "Terputus"),
-        Some(WarpState::Disconnecting) => theme::status_pill(ui, theme::WARN, "Memutus koneksi"),
-        Some(WarpState::Unknown(msg)) => {
-            theme::status_pill(ui, theme::WARN, &format!("Tidak diketahui: {msg}"))
+
+        if let Some(ab) = &state.warp_ab_result {
+            ui.add_space(theme::SP_SM);
+            theme::subtle_frame().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                render_ab_summary_row(ui, "Tanpa WARP", Some(&ab.without_warp));
+                render_ab_summary_row(ui, "Pakai WARP", Some(&ab.with_warp));
+                let delta = ab.with_warp.avg_ms - ab.without_warp.avg_ms;
+                let (color, verdict) =
+                    if ab.with_warp.loss_pct + 0.5 < ab.without_warp.loss_pct || delta <= -2.5 {
+                        (
+                            theme::OK,
+                            format!(
+                                "WARP lebih cepat ({delta:+.1} ms) — disarankan Nyalakan WARP."
+                            ),
+                        )
+                    } else if delta >= 2.5 || ab.with_warp.loss_pct > ab.without_warp.loss_pct + 0.5
+                    {
+                        (
+                            theme::WARN,
+                            format!(
+                                "Tanpa WARP lebih baik (WARP {delta:+.1} ms) — disarankan Matikan WARP."
+                            ),
+                        )
+                    } else {
+                        (
+                            theme::INFO,
+                            format!("Perbedaan minimal ({delta:+.1} ms) di jaringan ini."),
+                        )
+                    };
+                ui.label(RichText::new(verdict).color(color).size(theme::FS_LABEL).strong());
+            });
         }
-    }
+    });
 
     theme::section_divider(ui);
 
@@ -457,6 +658,20 @@ pub(crate) fn render_vpn_page(ui: &mut egui::Ui, state: &DpingUiState) -> Checks
                     }
                 });
             });
+        });
+        ui.add_space(theme::SP_MD);
+    }
+
+    if state.config.keep_warp_enabled {
+        theme::callout_frame(theme::INFO).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new(
+                    "Cloudflare WARP sedang ditandai aktif dari halaman Cek Koneksi dan akan dilewati saat menekan 'Matikan Semua VPN/Tunnel'.",
+                )
+                .color(theme::TEXT)
+                .size(theme::FS_LABEL),
+            );
         });
         ui.add_space(theme::SP_MD);
     }
@@ -557,4 +772,15 @@ pub(crate) fn render_vpn_page(ui: &mut egui::Ui, state: &DpingUiState) -> Checks
     );
 
     action
+}
+
+fn render_ab_summary_row(ui: &mut egui::Ui, label: &str, result: Option<&AbBenchResult>) {
+    let text = match result {
+        Some(r) => format!(
+            "{label}: avg {:.1} ms · p95 {:.1} ms · max {:.1} ms · jitter {:.1} ms · loss {:.1}% ({} sampel)",
+            r.avg_ms, r.p95_ms, r.max_ms, r.jitter_ms, r.loss_pct, r.samples
+        ),
+        None => format!("{label}: belum diukur"),
+    };
+    ui.label(RichText::new(text).color(theme::TEXT).size(theme::FS_LABEL));
 }

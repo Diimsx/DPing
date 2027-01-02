@@ -27,8 +27,10 @@ use crate::ipc::{DPING_PIPE_NAME, IpcRequest, IpcResponse, send_pipe_request};
 use crate::storage::{DataPaths, is_under_program_files};
 use crate::tray::{is_daemon_running, load_or_default_config, save_config_atomic, tray_tooltip};
 use crate::win::adapter::{
-    DEFAULT_DNS_CANDIDATES, WarpState, detect_default_gateway_ipv4, detect_warp_status,
-    measure_burst_p50,
+    AbBenchResult, ActiveNetApp, DEFAULT_DNS_CANDIDATES, WARP_DOWNLOAD_URL, WarpAbResult,
+    WarpState, WifiRssiSnapshot, detect_active_network_apps, detect_default_gateway_ipv4,
+    detect_warp_status, measure_ab_connection, measure_burst_p50, read_live_wifi_rssi,
+    run_warp_ab_test, set_warp_connected,
 };
 use crate::win::{AdapterAuditor, WinAdapterAuditor, to_wide_null};
 
@@ -212,7 +214,13 @@ enum BgResult {
     DnsBenchResult(Vec<(String, Option<f32>)>),
     BufferbloatIdle(Option<f32>),
     BufferbloatLoaded(Option<f32>),
+    ConnAbA(AbBenchResult),
+    ConnAbB(AbBenchResult),
     WarpStatus(WarpState),
+    WarpAction(Result<WarpState, String>, bool),
+    WarpAbDone(Result<WarpAbResult, String>),
+    WifiRssi(Option<WifiRssiSnapshot>),
+    ActiveNetApps(Vec<ActiveNetApp>),
     VpnAction(Result<String, String>),
     DnsAction(Result<String, String>),
     ChatReply(Result<String, String>),
@@ -254,8 +262,15 @@ pub(crate) struct DpingUiState {
     pub bb_loaded_ms: Option<f32>,
     pub bb_idle_loading: bool,
     pub bb_loaded_loading: bool,
+    pub conn_ab_a: Option<AbBenchResult>,
+    pub conn_ab_b: Option<AbBenchResult>,
+    pub conn_ab_loading: Option<bool>,
     pub warp_state: Option<WarpState>,
     pub warp_loading: bool,
+    pub warp_ab_loading: bool,
+    pub warp_ab_result: Option<WarpAbResult>,
+    pub wifi_rssi: Option<WifiRssiSnapshot>,
+    pub active_net_apps: Vec<ActiveNetApp>,
 }
 
 struct DpingUiApp {
@@ -266,6 +281,8 @@ struct DpingUiApp {
     tx: mpsc::Sender<BgResult>,
     last_poll: Instant,
     poll_in_flight: bool,
+    last_env_poll: Instant,
+    env_poll_in_flight: bool,
 }
 
 impl DpingUiApp {
@@ -317,8 +334,15 @@ impl DpingUiApp {
                 bb_loaded_ms: None,
                 bb_idle_loading: false,
                 bb_loaded_loading: false,
+                conn_ab_a: None,
+                conn_ab_b: None,
+                conn_ab_loading: None,
                 warp_state: None,
                 warp_loading: false,
+                warp_ab_loading: false,
+                warp_ab_result: None,
+                wifi_rssi: None,
+                active_net_apps: Vec::new(),
             },
             rx,
             tx,
@@ -326,6 +350,10 @@ impl DpingUiApp {
                 .checked_sub(STATUS_POLL_INTERVAL)
                 .unwrap_or_else(Instant::now),
             poll_in_flight: false,
+            last_env_poll: Instant::now()
+                .checked_sub(Duration::from_secs(10))
+                .unwrap_or_else(Instant::now),
+            env_poll_in_flight: false,
         };
         app.trigger_poll();
         app
@@ -557,9 +585,61 @@ impl DpingUiApp {
                         res.is_none(),
                     ));
                 }
+                BgResult::ConnAbA(res) => {
+                    self.state.conn_ab_loading = None;
+                    self.state.conn_ab_a = Some(res);
+                    self.state.toast = Some(("Pengukuran Koneksi A selesai.".to_string(), false));
+                }
+                BgResult::ConnAbB(res) => {
+                    self.state.conn_ab_loading = None;
+                    self.state.conn_ab_b = Some(res);
+                    self.state.toast = Some(("Pengukuran Koneksi B selesai.".to_string(), false));
+                }
                 BgResult::WarpStatus(ws) => {
                     self.state.warp_loading = false;
                     self.state.warp_state = Some(ws);
+                }
+                BgResult::WarpAction(Ok(ws), desired_on) => {
+                    self.state.warp_loading = false;
+                    self.state.warp_state = Some(ws.clone());
+                    let is_on = ws == WarpState::Connected;
+                    if self.state.config.keep_warp_enabled != (desired_on && is_on) {
+                        self.state.config.keep_warp_enabled = desired_on && is_on;
+                        self.send_config_update(self.state.config.clone());
+                    }
+                    let msg = if is_on {
+                        "Cloudflare WARP terhubung & disinkronkan dengan VPN & Tunnel."
+                    } else if desired_on {
+                        "Perintah WARP terkirim — cek status koneksi Anda."
+                    } else {
+                        "Cloudflare WARP dimatikan."
+                    };
+                    self.state.toast = Some((msg.to_string(), false));
+                }
+                BgResult::WarpAction(Err(err), _) => {
+                    self.state.warp_loading = false;
+                    self.state.toast = Some((err, true));
+                }
+                BgResult::WarpAbDone(Ok(ab)) => {
+                    self.state.warp_ab_loading = false;
+                    self.state.warp_state = Some(if ab.restored_to_connected {
+                        WarpState::Connected
+                    } else {
+                        WarpState::Disconnected
+                    });
+                    self.state.warp_ab_result = Some(ab);
+                    self.state.toast = Some(("Uji A/B WARP selesai.".to_string(), false));
+                }
+                BgResult::WarpAbDone(Err(err)) => {
+                    self.state.warp_ab_loading = false;
+                    self.state.toast = Some((err, true));
+                }
+                BgResult::WifiRssi(rssi) => {
+                    self.env_poll_in_flight = false;
+                    self.state.wifi_rssi = rssi;
+                }
+                BgResult::ActiveNetApps(apps) => {
+                    self.state.active_net_apps = apps;
                 }
                 BgResult::VpnAction(Ok(msg)) => {
                     self.state.toast = Some((msg, false));
@@ -737,6 +817,89 @@ impl DpingUiApp {
         });
     }
 
+    fn trigger_env_poll(&mut self) {
+        if self.env_poll_in_flight {
+            return;
+        }
+        self.env_poll_in_flight = true;
+        self.last_env_poll = Instant::now();
+        let tx = self.tx.clone();
+        let mut excludes = self.state.config.strict_safelist.clone();
+        for g in &self.state.config.games {
+            excludes.push(g.exe_name.clone());
+            if let Some(l) = &g.owned_by_launcher {
+                excludes.push(l.clone());
+            }
+        }
+        thread::spawn(move || {
+            let apps = detect_active_network_apps(&excludes);
+            let _ = tx.send(BgResult::ActiveNetApps(apps));
+            let rssi = read_live_wifi_rssi();
+            let _ = tx.send(BgResult::WifiRssi(rssi));
+        });
+    }
+
+    fn trigger_conn_ab(&mut self, is_b: bool) {
+        if self.state.conn_ab_loading.is_some() {
+            return;
+        }
+        self.state.conn_ab_loading = Some(is_b);
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let target: IpAddr = BUFFERBLOAT_TARGET_IP.parse().unwrap();
+            let res = measure_ab_connection(target, 15, 950);
+            let _ = tx.send(if is_b {
+                BgResult::ConnAbB(res)
+            } else {
+                BgResult::ConnAbA(res)
+            });
+        });
+    }
+
+    fn trigger_warp_toggle(&mut self, connect: bool) {
+        if self.state.warp_loading || self.state.warp_ab_loading {
+            return;
+        }
+        self.state.warp_loading = true;
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let res = set_warp_connected(connect);
+            let _ = tx.send(BgResult::WarpAction(res, connect));
+        });
+    }
+
+    fn trigger_warp_ab(&mut self) {
+        if self.state.warp_loading || self.state.warp_ab_loading {
+            return;
+        }
+        self.state.warp_ab_loading = true;
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let target: IpAddr = BUFFERBLOAT_TARGET_IP.parse().unwrap();
+            let res = run_warp_ab_test(target);
+            let _ = tx.send(BgResult::WarpAbDone(res));
+        });
+    }
+
+    fn open_warp_download(&mut self) {
+        let verb = to_wide_null("open");
+        let file = to_wide_null(WARP_DOWNLOAD_URL);
+        unsafe {
+            ShellExecuteW(
+                None,
+                PCWSTR(verb.as_ptr()),
+                PCWSTR(file.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            );
+        }
+        self.state.toast = Some((
+            "Membuka halaman resmi unduhan Cloudflare WARP...".to_string(),
+            false,
+        ));
+    }
+
     fn trigger_install_update(&mut self) {
         if self.state.installing_update {
             return;
@@ -796,7 +959,12 @@ impl DpingUiApp {
             }
             checks::ChecksAction::MeasureBufferbloatIdle => self.trigger_bufferbloat(false),
             checks::ChecksAction::MeasureBufferbloatLoaded => self.trigger_bufferbloat(true),
+            checks::ChecksAction::MeasureConnAbA => self.trigger_conn_ab(false),
+            checks::ChecksAction::MeasureConnAbB => self.trigger_conn_ab(true),
             checks::ChecksAction::CheckWarp => self.trigger_warp_check(),
+            checks::ChecksAction::ToggleWarp(connect) => self.trigger_warp_toggle(connect),
+            checks::ChecksAction::OpenWarpDownload => self.open_warp_download(),
+            checks::ChecksAction::RunWarpAbTest => self.trigger_warp_ab(),
             checks::ChecksAction::OpenRouterPage => self.open_router_page(),
             checks::ChecksAction::DisableVpns => {
                 self.state.toast = Some((
@@ -1058,6 +1226,10 @@ impl eframe::App for DpingUiApp {
         if self.last_poll.elapsed() >= STATUS_POLL_INTERVAL {
             self.trigger_poll();
         }
+        if self.page == SettingsPage::Home && self.last_env_poll.elapsed() >= Duration::from_secs(4)
+        {
+            self.trigger_env_poll();
+        }
         ui.ctx().request_repaint_after(Duration::from_millis(250));
 
         // Left Discord-style settings navigation rail.
@@ -1167,6 +1339,9 @@ impl DpingUiApp {
                 }
                 dashboard::DashboardAction::OpenVpn => {
                     self.page = SettingsPage::Vpn;
+                }
+                dashboard::DashboardAction::OpenSafelist => {
+                    self.page = SettingsPage::Safelist;
                 }
             },
             SettingsPage::Checks => {
@@ -1370,11 +1545,13 @@ mod tests {
             current_loss_pct: 0.0,
             rollback_clean: true,
             wifi_scan_paused: false,
+            focus_mode_active: false,
             status_headline: String::new(),
             recommended_actions: Vec::new(),
             vpn_disabled_names: Vec::new(),
             active_dns_override: Vec::new(),
             active_dns_interface: None,
+            top_bandwidth_apps: Vec::new(),
             latest_report: None,
         };
         let badges = format_status_badges(&snap);
@@ -1396,11 +1573,13 @@ mod tests {
             current_loss_pct: 0.0,
             rollback_clean: false,
             wifi_scan_paused: false,
+            focus_mode_active: false,
             status_headline: String::new(),
             recommended_actions: Vec::new(),
             vpn_disabled_names: Vec::new(),
             active_dns_override: Vec::new(),
             active_dns_interface: None,
+            top_bandwidth_apps: Vec::new(),
             latest_report: None,
         };
         let active_badges = format_status_badges(&active);

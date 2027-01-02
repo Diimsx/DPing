@@ -63,6 +63,19 @@ pub(crate) fn render_system_page(ui: &mut egui::Ui, state: &mut DpingUiState) ->
 
     if theme::setting_toggle_row(
         ui,
+        "Mode Fokus Game Otomatis (Power Plan & Throttling)",
+        "Mengaktifkan Power Plan High Performance, mematikan PCIe ASPM (AC), dan menyetel NetworkThrottlingIndex saat game aktif. Otomatis kembali seperti semula saat game ditutup.",
+        &mut state.config.auto_focus_mode,
+    )
+    .changed()
+    {
+        action = SettingsAction::SaveConfig;
+    }
+
+    theme::section_divider(ui);
+
+    if theme::setting_toggle_row(
+        ui,
         "Kirim Otomatis Laporan Masalah Baru (Tersanitasi)",
         "Jika server proxy DPing aktif, tiket masalah berulang otomatis terkirim ke developer tanpa perlu mengisi webhook. Semua IP/MAC/SSID/username disamarkan.",
         &mut state.config.admin_log.opt_in_auto_send,

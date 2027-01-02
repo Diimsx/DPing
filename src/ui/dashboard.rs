@@ -14,6 +14,7 @@ pub(crate) enum DashboardAction {
     OpenChecks,
     OpenGames,
     OpenVpn,
+    OpenSafelist,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -183,6 +184,64 @@ pub(crate) fn render(ui: &mut egui::Ui, state: &mut DpingUiState) -> DashboardAc
         );
         ui.add_space(theme::SP_MD);
         render_path_strip(ui, &build_path_strip(&status));
+        if let Some(rssi) = &state.wifi_rssi {
+            ui.add_space(theme::SP_SM);
+            let rssi_color = match rssi.rssi_dbm {
+                Some(dbm) if dbm < -70 => theme::BAD,
+                Some(dbm) if dbm < -60 => theme::WARN,
+                Some(_) => theme::OK,
+                None => match rssi.signal_percent {
+                    Some(p) if p < 60 => theme::BAD,
+                    Some(p) if p < 75 => theme::WARN,
+                    _ => theme::OK,
+                },
+            };
+            let mut parts = Vec::new();
+            if !rssi.band_label.is_empty() {
+                parts.push(rssi.band_label.clone());
+            }
+            if let Some(ch) = rssi.channel {
+                parts.push(format!("Ch {ch}"));
+            }
+            if let Some(sig) = rssi.signal_percent {
+                parts.push(format!("Sinyal {sig}%"));
+            }
+            if let Some(dbm) = rssi.rssi_dbm {
+                parts.push(format!("RSSI {dbm} dBm"));
+            }
+            let rssi_label = parts.join(" · ");
+            ui.horizontal_wrapped(|ui| {
+                theme::status_pill(
+                    ui,
+                    rssi_color,
+                    match rssi.rssi_dbm {
+                        Some(dbm) if dbm < -70 => "Wi-Fi Lemah",
+                        Some(dbm) if dbm < -60 => "Wi-Fi Sedang",
+                        _ => "Wi-Fi Kuat",
+                    },
+                );
+                ui.label(
+                    RichText::new(rssi_label)
+                        .color(theme::TEXT_MUTED)
+                        .size(theme::FS_LABEL),
+                );
+                if status.focus_mode_active {
+                    theme::status_pill(ui, theme::INFO, "Mode Fokus Aktif");
+                }
+            });
+            if matches!(rssi.rssi_dbm, Some(dbm) if dbm < -70) {
+                ui.label(
+                    RichText::new(
+                        "Sinyal Wi-Fi < -70 dBm rentan memicu jitter/packet loss. Coba dekatkan router, kurangi penghalang, atau uji kabel LAN.",
+                    )
+                    .color(theme::WARN)
+                    .size(theme::FS_CAPTION),
+                );
+            }
+        } else if status.focus_mode_active {
+            ui.add_space(theme::SP_SM);
+            theme::status_pill(ui, theme::INFO, "Mode Fokus Aktif");
+        }
     });
 
     ui.add_space(theme::SP_MD);
@@ -456,6 +515,67 @@ pub(crate) fn render(ui: &mut egui::Ui, state: &mut DpingUiState) -> DashboardAc
 
     theme::section_divider(ui);
 
+    // 3b. Active network/bandwidth apps (ETW bytes/sec in Admin game sessions, or live TCP count).
+    ui.horizontal(|ui| {
+        theme::section_header(
+            ui,
+            "Aplikasi Jaringan Aktif",
+            Some(if !status.top_bandwidth_apps.is_empty() {
+                "Pemakaian upload/download real-time (ETW) di luar game & safelist."
+            } else {
+                "Aplikasi non-safelist dengan koneksi TCP aktif terbanyak saat ini."
+            }),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if theme::secondary_button(ui, "Atur Safelist & Jeda").clicked() {
+                action = DashboardAction::OpenSafelist;
+            }
+        });
+    });
+    ui.add_space(theme::SP_SM);
+    theme::card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        if !status.top_bandwidth_apps.is_empty() {
+            egui::Grid::new("dash_bw_grid")
+                .striped(true)
+                .min_col_width(100.0)
+                .show(ui, |ui| {
+                    ui.label(RichText::new("Aplikasi").color(theme::TEXT_DIM).strong());
+                    ui.label(RichText::new("Upload").color(theme::TEXT_DIM).strong());
+                    ui.label(RichText::new("Download").color(theme::TEXT_DIM).strong());
+                    ui.end_row();
+                    for app in &status.top_bandwidth_apps {
+                        ui.label(RichText::new(&app.name).color(theme::TEXT));
+                        ui.label(format!("{} KB/s", app.tx_bytes_per_sec / 1024));
+                        ui.label(format!("{} KB/s", app.rx_bytes_per_sec / 1024));
+                        ui.end_row();
+                    }
+                });
+        } else if !state.active_net_apps.is_empty() {
+            egui::Grid::new("dash_tcp_grid")
+                .striped(true)
+                .min_col_width(120.0)
+                .show(ui, |ui| {
+                    ui.label(RichText::new("Aplikasi").color(theme::TEXT_DIM).strong());
+                    ui.label(RichText::new("Koneksi TCP Aktif").color(theme::TEXT_DIM).strong());
+                    ui.end_row();
+                    for app in &state.active_net_apps {
+                        ui.label(RichText::new(&app.exe_name).color(theme::TEXT));
+                        ui.label(format!("{} koneksi", app.tcp_connections));
+                        ui.end_row();
+                    }
+                });
+        } else {
+            ui.label(
+                RichText::new("Tidak ada aplikasi latar belakang dengan trafik jaringan menonjol.")
+                    .color(theme::TEXT_MUTED)
+                    .size(theme::FS_LABEL),
+            );
+        }
+    });
+
+    theme::section_divider(ui);
+
     // 4. Related Settings shortcuts (Discord feel).
     ui.label(
         RichText::new("Pintasan Terkait")
@@ -625,11 +745,13 @@ mod tests {
             current_loss_pct: 0.0,
             rollback_clean: false,
             wifi_scan_paused: true,
+            focus_mode_active: false,
             status_headline: String::new(),
             recommended_actions: Vec::new(),
             vpn_disabled_names: Vec::new(),
             active_dns_override: Vec::new(),
             active_dns_interface: None,
+            top_bandwidth_apps: Vec::new(),
             latest_report: Some(SessionReport {
                 session_id: "s1".to_string(),
                 game_name: "Valorant".to_string(),

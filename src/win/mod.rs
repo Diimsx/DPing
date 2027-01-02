@@ -7,7 +7,8 @@ use windows::Win32::Foundation::{CloseHandle, HANDLE};
 
 pub use crate::analyzer::{AdapterAudit, LinkType, ProcessBandwidth};
 pub use crate::snapshot::{
-    DnsBackup, LiveProcessInfo, ServiceBackup, SuspendedProcessRecord, WifiAutoconfBackup,
+    DnsBackup, FocusModeBackup, LiveProcessInfo, ServiceBackup, SuspendedProcessRecord,
+    WifiAutoconfBackup,
 };
 
 pub mod adapter;
@@ -186,6 +187,15 @@ pub trait SystemMutator: Send + Sync {
     }
     /// Restores Windows WLAN AutoConfig background scanning from a saved snapshot backup.
     fn restore_wifi_autoconf(&self, _backup: &WifiAutoconfBackup) -> Result<(), WinMutateError> {
+        Ok(())
+    }
+    /// Temporarily activates Game Focus Mode (High Performance power plan, PCIe ASPM off on AC,
+    /// and `NetworkThrottlingIndex = 0xFFFFFFFF`), returning a backup for exact rollback.
+    fn apply_focus_mode(&self) -> Result<Option<FocusModeBackup>, WinMutateError> {
+        Ok(None)
+    }
+    /// Restores the saved Power Plan and `NetworkThrottlingIndex` from Focus Mode.
+    fn restore_focus_mode(&self, _backup: &FocusModeBackup) -> Result<(), WinMutateError> {
         Ok(())
     }
 }

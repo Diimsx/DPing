@@ -127,6 +127,8 @@ pub struct EngineStatusSnapshot {
     #[serde(default)]
     pub wifi_scan_paused: bool,
     #[serde(default)]
+    pub focus_mode_active: bool,
+    #[serde(default)]
     pub status_headline: String,
     #[serde(default)]
     pub recommended_actions: Vec<String>,
@@ -136,6 +138,8 @@ pub struct EngineStatusSnapshot {
     pub active_dns_override: Vec<String>,
     #[serde(default)]
     pub active_dns_interface: Option<String>,
+    #[serde(default)]
+    pub top_bandwidth_apps: Vec<ProcessBandwidth>,
     pub latest_report: Option<SessionReport>,
 }
 
@@ -180,6 +184,7 @@ struct ActiveSessionState {
     services_paused: bool,
     qos_applied: bool,
     wifi_autoconf_paused: bool,
+    focus_mode_active: bool,
     gateway_lost_streak: u32,
     local_mitigation_applied: bool,
     throttled_pids: Vec<u32>,
@@ -380,6 +385,10 @@ where
                 .active_session
                 .as_ref()
                 .is_some_and(|s| s.wifi_autoconf_paused),
+            focus_mode_active: self
+                .active_session
+                .as_ref()
+                .is_some_and(|s| s.focus_mode_active),
             status_headline: self
                 .active_session
                 .as_ref()
@@ -398,6 +407,28 @@ where
             vpn_disabled_names: self.collect_vpn_disabled_names(),
             active_dns_override: self.manual_dns_servers.clone(),
             active_dns_interface: self.manual_dns_interface.clone(),
+            top_bandwidth_apps: self
+                .active_session
+                .as_ref()
+                .map(|s| {
+                    let mut apps: Vec<ProcessBandwidth> = s
+                        .last_traffic
+                        .iter()
+                        .filter(|p| {
+                            (p.tx_bytes_per_sec + p.rx_bytes_per_sec) > 0
+                                && resolve_protection_decision(&p.name, Some(&s.game), &self.config)
+                                    != ProcessActionPolicy::StrictProtected
+                        })
+                        .cloned()
+                        .collect();
+                    apps.sort_by(|a, b| {
+                        (b.tx_bytes_per_sec + b.rx_bytes_per_sec)
+                            .cmp(&(a.tx_bytes_per_sec + a.rx_bytes_per_sec))
+                    });
+                    apps.truncate(6);
+                    apps
+                })
+                .unwrap_or_default(),
             latest_report: report,
         }
     }
@@ -449,6 +480,7 @@ where
             adapter_power_tweak: None,
             dns_backup: self.manual_dns_backup.clone(),
             wifi_autoconf_backup: None,
+            focus_mode_backup: None,
             vpn_services: self.vpn_services_disabled.clone(),
             suspended_vpn_processes: self.vpn_suspended_disabled.clone(),
         };
@@ -599,6 +631,9 @@ where
                 continue;
             }
             let pname = proc_names_by_pid.get(&svc.pid).copied();
+            if self.config.keep_warp_enabled && is_cloudflare_warp_entry(&svc.name, &svc.display_name, pname) {
+                continue;
+            }
             if is_vpn_service_candidate(&svc.name, &svc.display_name, pname)
                 && !svc_names_to_stop
                     .iter()
@@ -624,6 +659,9 @@ where
                 continue;
             }
             if !is_vpn_process_name(&p.name) {
+                continue;
+            }
+            if self.config.keep_warp_enabled && is_cloudflare_warp_entry(&p.name, "", Some(&p.name)) {
                 continue;
             }
             if crate::win::process::is_protected_process(p.pid, &p.name) {
@@ -751,6 +789,7 @@ where
                 adapter_power_tweak: None,
                 dns_backup: None,
                 wifi_autoconf_backup: None,
+                focus_mode_backup: None,
                 vpn_services: Vec::new(),
                 suspended_vpn_processes: self.vpn_suspended_disabled.clone(),
             };
@@ -902,6 +941,12 @@ where
 
                 if let Some(wifi_backup) = &plan.wifi_autoconf_to_restore {
                     if self.mutator.restore_wifi_autoconf(wifi_backup).is_err() {
+                        all_ok = false;
+                    }
+                }
+
+                if let Some(focus_backup) = &plan.focus_mode_to_restore {
+                    if self.mutator.restore_focus_mode(focus_backup).is_err() {
                         all_ok = false;
                     }
                 }
@@ -1088,6 +1133,7 @@ where
             adapter_power_tweak: None,
             dns_backup: self.manual_dns_backup.clone(),
             wifi_autoconf_backup: None,
+            focus_mode_backup: None,
             vpn_services: self.vpn_services_disabled.clone(),
             suspended_vpn_processes: self.vpn_suspended_disabled.clone(),
         };
@@ -1121,6 +1167,7 @@ where
             services_paused: false,
             qos_applied: false,
             wifi_autoconf_paused: false,
+            focus_mode_active: false,
             gateway_lost_streak: 0,
             local_mitigation_applied: false,
             throttled_pids: Vec::new(),
@@ -1369,6 +1416,32 @@ where
                             .to_string(),
                     );
                 }
+            }
+        }
+
+        // Auto-enable Game Focus Mode (High Performance power plan, PCIe ASPM off on AC,
+        // and NetworkThrottlingIndex = 0xFFFFFFFF) with full snapshot rollback on exit/crash.
+        if self.mode == EngineMode::FullAdmin
+            && self.config.auto_focus_mode
+            && !session.focus_mode_active
+        {
+            if let Ok(Some(backup)) = self.mutator.apply_focus_mode() {
+                session.snapshot.focus_mode_backup = Some(backup.clone());
+                session.focus_mode_active = true;
+                if let Err(err) =
+                    save_snapshot_atomic(&self.paths.snapshot_path, &session.snapshot)
+                {
+                    if self.mutator.restore_focus_mode(&backup).is_ok() {
+                        session.snapshot.focus_mode_backup = None;
+                        session.focus_mode_active = false;
+                    }
+                    self.active_session = Some(session);
+                    return Err(EngineError::Snapshot(err.to_string()));
+                }
+                session.push_action_unique(
+                    "Mengaktifkan Mode Fokus Game (Power Plan High Performance & NetworkThrottlingIndex). Otomatis pulih saat selesai."
+                        .to_string(),
+                );
             }
         }
 
@@ -1869,6 +1942,12 @@ where
                 }
             }
 
+            if let Some(focus_backup) = &plan.focus_mode_to_restore {
+                if self.mutator.restore_focus_mode(focus_backup).is_err() {
+                    rollback_ok = false;
+                }
+            }
+
             if rollback_ok {
                 let keep_overrides = !self.vpn_services_disabled.is_empty()
                     || !self.vpn_suspended_disabled.is_empty()
@@ -1885,6 +1964,7 @@ where
                         adapter_power_tweak: None,
                         dns_backup: self.manual_dns_backup.clone(),
                         wifi_autoconf_backup: None,
+                        focus_mode_backup: None,
                         vpn_services: self.vpn_services_disabled.clone(),
                         suspended_vpn_processes: self.vpn_suspended_disabled.clone(),
                     };
@@ -1901,6 +1981,7 @@ where
             && (session.services_paused
                 || session.qos_applied
                 || session.wifi_autoconf_paused
+                || session.focus_mode_active
                 || !session.suspended_pids.is_empty())
         {
             session.push_action_unique(
@@ -2161,13 +2242,33 @@ fn verdict_event_note(
         DiagnosisVerdict::ExternalIspRouteShift {
             border_hop_ms,
             anchor_ms,
-        } => Some(format!(
-            "Gangguan rute ISP terdeteksi di hop perbatasan ({border_hop_ms:.0} ms) dan tujuan ({anchor_ms:.0} ms). Tidak ada perubahan lokal yang dilakukan."
-        )),
+        } => {
+            let border_str = fmt_rtt_or_timeout(*border_hop_ms);
+            let anchor_str = fmt_rtt_or_timeout(*anchor_ms);
+            Some(format!(
+                "Gangguan rute ISP terdeteksi di hop perbatasan ({border_str}) dan tujuan ({anchor_str}). Tidak ada perubahan lokal yang dilakukan."
+            ))
+        }
         DiagnosisVerdict::UnknownRecurringIssue { signature } => {
             Some(humanize_unknown_signature(signature, local_mitigation_applied))
         }
     }
+}
+
+fn fmt_rtt_or_timeout(ms: f32) -> String {
+    if !ms.is_finite() || ms < 0.0 {
+        "timeout".to_string()
+    } else {
+        format!("{ms:.0} ms")
+    }
+}
+
+fn is_cloudflare_warp_entry(name: &str, display_name: &str, process_name: Option<&str>) -> bool {
+    let matches = |s: &str| {
+        let low = s.to_ascii_lowercase();
+        low.contains("cloudflarewarp") || low.contains("cloudflare warp") || low.contains("warp-svc")
+    };
+    matches(name) || matches(display_name) || process_name.is_some_and(matches)
 }
 
 fn verdict_summary(verdict: &DiagnosisVerdict, local_mitigation_applied: bool) -> String {
@@ -2537,6 +2638,7 @@ mod tests {
             adapter_power_tweak: None,
             dns_backup: None,
             wifi_autoconf_backup: None,
+            focus_mode_backup: None,
             vpn_services: Vec::new(),
             suspended_vpn_processes: Vec::new(),
         };
@@ -2991,6 +3093,7 @@ mod tests {
             adapter_power_tweak: None,
             dns_backup: None,
             wifi_autoconf_backup: None,
+            focus_mode_backup: None,
             vpn_services: Vec::new(),
             suspended_vpn_processes: Vec::new(),
         };
@@ -4144,5 +4247,32 @@ mod tests {
         assert!(engine.apply_dns_override(&["2606:4700:4700::1111".to_string()]).is_err());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_external_isp_timeout_copy_and_warp_entry_match() {
+        assert_eq!(
+            verdict_event_note(
+                &DiagnosisVerdict::ExternalIspRouteShift {
+                    border_hop_ms: 7.0,
+                    anchor_ms: -1.0,
+                },
+                false,
+            )
+            .as_deref(),
+            Some(
+                "Gangguan rute ISP terdeteksi di hop perbatasan (7 ms) dan tujuan (timeout). Tidak ada perubahan lokal yang dilakukan."
+            )
+        );
+        assert!(is_cloudflare_warp_entry(
+            "CloudflareWARP",
+            "Cloudflare WARP",
+            Some("warp-svc.exe")
+        ));
+        assert!(!is_cloudflare_warp_entry(
+            "RvControlSvc",
+            "Radmin VPN Control Service",
+            Some("RvControlSvc.exe")
+        ));
     }
 }

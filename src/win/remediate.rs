@@ -46,8 +46,9 @@ use windows::core::{BSTR, GUID, PCWSTR, PWSTR};
 use super::adapter::find_adapter_class_subkey;
 use super::process::{lower_process_priority_impl, resume_process_impl, suspend_process_impl};
 use super::{
-    DnsBackup, QosApplyBackup, RunningServiceInfo, ServiceBackup, SuspendedProcessRecord,
-    SystemMutator, WifiAutoconfBackup, WinMutateError, exe_basename, read_wide_ptr, to_wide_null,
+    DnsBackup, FocusModeBackup, QosApplyBackup, RunningServiceInfo, ServiceBackup,
+    SuspendedProcessRecord, SystemMutator, WifiAutoconfBackup, WinMutateError, exe_basename,
+    read_wide_ptr, to_wide_null,
 };
 
 const QOS_REG_KEY: &str = r"SYSTEM\CurrentControlSet\Services\Tcpip\QoS";
@@ -1352,6 +1353,230 @@ impl SystemMutator for WinSystemMutator {
         let _ = self.set_wifi_autoconf(&backup.interface_guid, backup.previous_enabled)?;
         Ok(())
     }
+
+    fn apply_focus_mode(&self) -> Result<Option<FocusModeBackup>, WinMutateError> {
+        use std::os::windows::process::CommandExt;
+        use std::process::Command;
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const HIGH_PERF_GUID: &str = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c";
+        const SUB_PCIEXPRESS: &str = "501a4d13-42af-4429-9fd1-a8218c268e20";
+        const ASPM_SETTING: &str = "ee12f906-d277-404b-b6da-e5fa1a576df5";
+
+        let prev_guid = Command::new("powercfg")
+            .args(["/getactivescheme"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .ok()
+            .and_then(|out| parse_powercfg_active_guid(&String::from_utf8_lossy(&out.stdout)));
+
+        let mut switched_scheme = None;
+        if let Some(ref orig) = prev_guid {
+            if !orig.eq_ignore_ascii_case(HIGH_PERF_GUID) {
+                if let Ok(status) = Command::new("powercfg")
+                    .args(["/setactive", HIGH_PERF_GUID])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .status()
+                {
+                    if status.success() {
+                        switched_scheme = Some(orig.clone());
+                    }
+                }
+            }
+        }
+
+        // Disable PCIe Link State Power Management (ASPM = 0) on AC to reduce Wi-Fi micro-sleep spikes.
+        let _ = Command::new("powercfg")
+            .args(["/setacvalueindex", "SCHEME_CURRENT", SUB_PCIEXPRESS, ASPM_SETTING, "0"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+        let _ = Command::new("powercfg")
+            .args(["/setactive", "SCHEME_CURRENT"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+
+        let (had_val, prev_throttle) = read_network_throttling_index();
+        let wrote_throttle = write_network_throttling_index(u32::MAX).is_ok();
+
+        if switched_scheme.is_none() && !wrote_throttle {
+            return Ok(None);
+        }
+
+        Ok(Some(FocusModeBackup {
+            previous_power_scheme_guid: switched_scheme,
+            previous_network_throttling_index: prev_throttle,
+            had_network_throttling_value: had_val,
+        }))
+    }
+
+    fn restore_focus_mode(&self, backup: &FocusModeBackup) -> Result<(), WinMutateError> {
+        use std::os::windows::process::CommandExt;
+        use std::process::Command;
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut first_err: Option<WinMutateError> = None;
+
+        if let Some(ref orig_guid) = backup.previous_power_scheme_guid {
+            match Command::new("powercfg")
+                .args(["/setactive", orig_guid])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+            {
+                Ok(s) if s.success() => {}
+                Ok(s) => {
+                    first_err = Some(WinMutateError::Win32Error {
+                        code: s.code().unwrap_or(1) as u32,
+                        context: "powercfg /setactive restore".to_string(),
+                    });
+                }
+                Err(e) => {
+                    first_err = Some(WinMutateError::Win32Error {
+                        code: 1,
+                        context: format!("powercfg restore: {e}"),
+                    });
+                }
+            }
+        }
+
+        let reg_res = if backup.had_network_throttling_value {
+            if let Some(val) = backup.previous_network_throttling_index {
+                write_network_throttling_index(val)
+            } else {
+                Ok(())
+            }
+        } else {
+            delete_network_throttling_index()
+        };
+        if let Err(err) = reg_res {
+            if first_err.is_none() {
+                first_err = Some(err);
+            }
+        }
+
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+}
+
+const MULTIMEDIA_PROFILE_KEY: &str =
+    r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile";
+const NETWORK_THROTTLING_VALUE: &str = "NetworkThrottlingIndex";
+
+/// Extracts the active Windows power scheme GUID from `powercfg /getactivescheme` output.
+pub(crate) fn parse_powercfg_active_guid(output: &str) -> Option<String> {
+    for token in output.split_whitespace() {
+        let clean = token.trim_matches(|c: char| !c.is_ascii_hexdigit() && c != '-');
+        if clean.len() == 36
+            && clean.as_bytes()[8] == b'-'
+            && clean.as_bytes()[13] == b'-'
+            && clean.as_bytes()[18] == b'-'
+            && clean.as_bytes()[23] == b'-'
+            && clean
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || b == b'-')
+        {
+            return Some(clean.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+fn read_network_throttling_index() -> (bool, Option<u32>) {
+    let key_w = to_wide_null(MULTIMEDIA_PROFILE_KEY);
+    let val_w = to_wide_null(NETWORK_THROTTLING_VALUE);
+    let mut hkey = HKEY::default();
+    if unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(key_w.as_ptr()),
+            Some(0),
+            KEY_READ,
+            &mut hkey,
+        )
+    } != WIN32_ERROR(0)
+    {
+        return (false, None);
+    }
+    let _guard = OwnedRegKey(hkey);
+
+    let mut reg_type = REG_VALUE_TYPE::default();
+    let mut data = 0u32;
+    let mut data_len = size_of::<u32>() as u32;
+    let res = unsafe {
+        RegQueryValueExW(
+            hkey,
+            PCWSTR(val_w.as_ptr()),
+            None,
+            Some(&mut reg_type),
+            Some((&raw mut data).cast::<u8>()),
+            Some(&mut data_len),
+        )
+    };
+    if res == WIN32_ERROR(0) && reg_type == REG_DWORD && data_len == size_of::<u32>() as u32 {
+        (true, Some(data))
+    } else {
+        (false, None)
+    }
+}
+
+fn write_network_throttling_index(value: u32) -> Result<(), WinMutateError> {
+    let key_w = to_wide_null(MULTIMEDIA_PROFILE_KEY);
+    let val_w = to_wide_null(NETWORK_THROTTLING_VALUE);
+    let mut hkey = HKEY::default();
+    let open_err = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(key_w.as_ptr()),
+            Some(0),
+            KEY_WRITE,
+            &mut hkey,
+        )
+    };
+    if open_err != WIN32_ERROR(0) {
+        return Err(map_win32_code(open_err.0, "RegOpenKeyExW(Multimedia)"));
+    }
+    let _guard = OwnedRegKey(hkey);
+
+    let bytes = value.to_ne_bytes();
+    let set_err = unsafe {
+        RegSetValueExW(
+            hkey,
+            PCWSTR(val_w.as_ptr()),
+            Some(0),
+            REG_DWORD,
+            Some(&bytes),
+        )
+    };
+    if set_err != WIN32_ERROR(0) {
+        return Err(map_win32_code(set_err.0, "RegSetValueExW(NetworkThrottlingIndex)"));
+    }
+    Ok(())
+}
+
+fn delete_network_throttling_index() -> Result<(), WinMutateError> {
+    let key_w = to_wide_null(MULTIMEDIA_PROFILE_KEY);
+    let val_w = to_wide_null(NETWORK_THROTTLING_VALUE);
+    let mut hkey = HKEY::default();
+    let open_err = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(key_w.as_ptr()),
+            Some(0),
+            KEY_WRITE,
+            &mut hkey,
+        )
+    };
+    if open_err != WIN32_ERROR(0) {
+        return Ok(());
+    }
+    let _guard = OwnedRegKey(hkey);
+    let del_err = unsafe { RegDeleteValueW(hkey, PCWSTR(val_w.as_ptr())) };
+    if del_err != WIN32_ERROR(0) && del_err != ERROR_FILE_NOT_FOUND {
+        return Err(map_win32_code(del_err.0, "RegDeleteValueW(NetworkThrottlingIndex)"));
+    }
+    Ok(())
 }
 
 fn parse_braced_guid(raw: &str) -> Result<GUID, WinMutateError> {
@@ -1676,5 +1901,15 @@ mod tests {
             ops.actions,
             vec!["pause:DoSvc".to_string(), "continue:DoSvc".to_string()]
         );
+    }
+
+    #[test]
+    fn test_parse_powercfg_active_guid() {
+        let sample = "Power Scheme GUID: 381b4222-f694-41f0-9685-ff5bb260df2e  (Balanced)";
+        assert_eq!(
+            parse_powercfg_active_guid(sample),
+            Some("381b4222-f694-41f0-9685-ff5bb260df2e".to_string())
+        );
+        assert_eq!(parse_powercfg_active_guid("invalid output"), None);
     }
 }

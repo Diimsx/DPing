@@ -84,6 +84,10 @@ pub struct AppConfig {
     pub auto_start_enabled: bool,
     #[serde(default = "default_true")]
     pub auto_pause_wifi_scan: bool,
+    #[serde(default = "default_true")]
+    pub auto_focus_mode: bool,
+    #[serde(default)]
+    pub keep_warp_enabled: bool,
     pub ai: AiConfig,
     pub admin_log: AdminLogConfig,
     #[serde(default = "default_release_repo")]
@@ -151,6 +155,8 @@ impl Default for AppConfig {
             auto_suspend_opt_in: vec!["OneDrive.exe".to_string()],
             auto_start_enabled: false,
             auto_pause_wifi_scan: true,
+            auto_focus_mode: true,
+            keep_warp_enabled: false,
             ai: AiConfig::default(),
             admin_log: AdminLogConfig::default(),
             github_release_repo: default_release_repo(),

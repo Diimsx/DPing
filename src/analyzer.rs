@@ -308,8 +308,8 @@ impl AnalyzerStateMachine {
             {
                 (
                     DiagnosisVerdict::ExternalIspRouteShift {
-                        border_hop_ms: sample.border_hop_rtt_ms.unwrap_or(0.0),
-                        anchor_ms: sample.anchor_rtt_ms.unwrap_or(0.0),
+                        border_hop_ms: sample.border_hop_rtt_ms.unwrap_or(-1.0),
+                        anchor_ms: sample.anchor_rtt_ms.unwrap_or(-1.0),
                     },
                     RemediationKind::NotifyExternalIspShift,
                 )

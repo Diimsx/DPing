@@ -4,7 +4,9 @@ use std::mem::size_of;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, HANDLE, WIN32_ERROR};
+use windows::Win32::Foundation::{
+    ERROR_BUFFER_OVERFLOW, ERROR_INSUFFICIENT_BUFFER, HANDLE, WIN32_ERROR,
+};
 use windows::Win32::NetworkManagement::IpHelper::{
     GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_INCLUDE_PREFIX, GetAdaptersAddresses,
     IP_ADAPTER_ADDRESSES_LH,
@@ -1126,6 +1128,9 @@ pub fn measure_burst_p50(target: IpAddr, count: usize) -> Option<f32> {
     Some(samples[(samples.len() - 1) / 2])
 }
 
+/// Official Cloudflare WARP download URL opened when `warp-cli` is not yet installed.
+pub const WARP_DOWNLOAD_URL: &str = "https://one.one.one.one/";
+
 /// Read-only status of Cloudflare WARP on the local PC.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WarpState {
@@ -1135,6 +1140,55 @@ pub enum WarpState {
     Disconnected,
     Disconnecting,
     Unknown(String),
+}
+
+/// Summary statistics from an A/B latency benchmark (either connection A/B or WARP A/B).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AbBenchResult {
+    pub avg_ms: f32,
+    pub p95_ms: f32,
+    pub max_ms: f32,
+    pub jitter_ms: f32,
+    pub loss_pct: f32,
+    pub samples: usize,
+}
+
+/// Comparison result between ping without WARP vs ping with WARP enabled.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WarpAbResult {
+    pub without_warp: AbBenchResult,
+    pub with_warp: AbBenchResult,
+    pub restored_to_connected: bool,
+}
+
+/// Live Wi-Fi radio snapshot parsed from `netsh wlan show interfaces` (read-only).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WifiRssiSnapshot {
+    pub band_label: String,
+    pub channel: Option<u32>,
+    pub signal_percent: Option<u32>,
+    pub rssi_dbm: Option<i32>,
+    pub rx_mbps: Option<String>,
+    pub tx_mbps: Option<String>,
+}
+
+/// Active non-game network consumer detected via TCP connection table (works without admin/driver).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveNetApp {
+    pub pid: u32,
+    pub exe_name: String,
+    pub tcp_connections: usize,
+}
+
+fn find_warp_cli_path() -> Option<std::path::PathBuf> {
+    let candidates = [
+        r"C:\Program Files\Cloudflare\Cloudflare WARP\warp-cli.exe",
+        r"C:\Program Files (x86)\Cloudflare\Cloudflare WARP\warp-cli.exe",
+    ];
+    candidates
+        .iter()
+        .map(std::path::PathBuf::from)
+        .find(|p| p.exists())
 }
 
 /// Parses `warp-cli --no-paginate --no-ansi status` output without side effects.
@@ -1161,19 +1215,10 @@ pub fn parse_warp_status_output(output: &str) -> WarpState {
 /// Detects whether Cloudflare WARP is installed and queries its status read-only (never modifies it).
 pub fn detect_warp_status() -> WarpState {
     use std::os::windows::process::CommandExt;
-    use std::path::PathBuf;
     use std::process::Command;
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let candidates = [
-        r"C:\Program Files\Cloudflare\Cloudflare WARP\warp-cli.exe",
-        r"C:\Program Files (x86)\Cloudflare\Cloudflare WARP\warp-cli.exe",
-    ];
-    let Some(cli_path) = candidates
-        .iter()
-        .map(PathBuf::from)
-        .find(|p| p.exists())
-    else {
+    let Some(cli_path) = find_warp_cli_path() else {
         return WarpState::NotInstalled;
     };
 
@@ -1193,6 +1238,325 @@ pub fn detect_warp_status() -> WarpState {
         }
         Err(err) => WarpState::Unknown(err.to_string()),
     }
+}
+
+/// Connects or disconnects Cloudflare WARP via the official `warp-cli` binary.
+pub fn set_warp_connected(connect: bool) -> Result<WarpState, String> {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let Some(cli_path) = find_warp_cli_path() else {
+        return Err("Cloudflare WARP belum terpasang di komputer ini.".to_string());
+    };
+    let subcmd = if connect { "connect" } else { "disconnect" };
+    let out = Command::new(cli_path)
+        .args(["--no-paginate", "--no-ansi", subcmd])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("gagal menjalankan warp-cli {subcmd}: {e}"))?;
+    if !out.status.success() {
+        let err_txt = String::from_utf8_lossy(&out.stderr);
+        let msg = err_txt.trim();
+        return Err(if msg.is_empty() {
+            format!("warp-cli {subcmd} gagal dijalankan.")
+        } else {
+            format!("warp-cli {subcmd} gagal: {msg}")
+        });
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let wanted = if connect {
+        WarpState::Connected
+    } else {
+        WarpState::Disconnected
+    };
+    let mut last = detect_warp_status();
+    while last != wanted && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(500));
+        last = detect_warp_status();
+    }
+    Ok(last)
+}
+
+/// Computes avg/p95/max/jitter/loss summary from raw ping samples (`None` = timeout/loss).
+pub fn compute_ab_stats(samples: &[Option<f32>]) -> AbBenchResult {
+    if samples.is_empty() {
+        return AbBenchResult {
+            avg_ms: 0.0,
+            p95_ms: 0.0,
+            max_ms: 0.0,
+            jitter_ms: 0.0,
+            loss_pct: 100.0,
+            samples: 0,
+        };
+    }
+    let mut valid: Vec<f32> = samples
+        .iter()
+        .filter_map(|s| s.filter(|v| v.is_finite() && *v >= 0.0))
+        .collect();
+    let lost = samples.len().saturating_sub(valid.len());
+    let loss_pct = (lost as f32 * 100.0) / samples.len() as f32;
+    if valid.is_empty() {
+        return AbBenchResult {
+            avg_ms: 0.0,
+            p95_ms: 0.0,
+            max_ms: 0.0,
+            jitter_ms: 0.0,
+            loss_pct,
+            samples: samples.len(),
+        };
+    }
+    let avg_ms = valid.iter().sum::<f32>() / valid.len() as f32;
+    let mut diffs = Vec::new();
+    for pair in valid.windows(2) {
+        diffs.push((pair[1] - pair[0]).abs());
+    }
+    let jitter_ms = if diffs.is_empty() {
+        0.0
+    } else {
+        diffs.iter().sum::<f32>() / diffs.len() as f32
+    };
+    valid.sort_by(|a, b| a.total_cmp(b));
+    let max_ms = *valid.last().unwrap_or(&0.0);
+    let p95_idx = ((0.95 * valid.len() as f64).ceil() as usize)
+        .saturating_sub(1)
+        .min(valid.len() - 1);
+    let p95_ms = valid[p95_idx];
+
+    AbBenchResult {
+        avg_ms,
+        p95_ms,
+        max_ms,
+        jitter_ms,
+        loss_pct,
+        samples: samples.len(),
+    }
+}
+
+/// Measures latency statistics across `sample_count` pings spaced ~`interval_ms` apart.
+pub fn measure_ab_connection(
+    target: IpAddr,
+    sample_count: usize,
+    interval_ms: u64,
+) -> AbBenchResult {
+    use crate::win::{NetworkProber, WinNetworkProber};
+    use std::thread;
+    use std::time::Duration;
+
+    let prober = WinNetworkProber;
+    let mut results = Vec::with_capacity(sample_count);
+    for i in 0..sample_count {
+        let rtt = prober.ping_once(target, 1_000).ok().flatten();
+        results.push(rtt);
+        if i + 1 < sample_count && interval_ms > 0 {
+            thread::sleep(Duration::from_millis(interval_ms));
+        }
+    }
+    compute_ab_stats(&results)
+}
+
+/// Runs a comparative ping benchmark without WARP vs with WARP enabled, then restores
+/// the user's original WARP connection state so DPing never leaves a tunnel on silently.
+pub fn run_warp_ab_test(target: IpAddr) -> Result<WarpAbResult, String> {
+    let initial = detect_warp_status();
+    if initial == WarpState::NotInstalled {
+        return Err("Cloudflare WARP belum terpasang. Unduh dulu dari tombol di bawah.".to_string());
+    }
+    let was_connected = initial == WarpState::Connected;
+
+    if was_connected {
+        let _ = set_warp_connected(false)?;
+    }
+    let without_warp = measure_ab_connection(target, 10, 450);
+
+    let after_conn = set_warp_connected(true)?;
+    if after_conn != WarpState::Connected {
+        if !was_connected {
+            let _ = set_warp_connected(false);
+        }
+        return Err("Cloudflare WARP gagal tersambung untuk uji A/B.".to_string());
+    }
+    let with_warp = measure_ab_connection(target, 10, 450);
+
+    if !was_connected {
+        let _ = set_warp_connected(false);
+    }
+
+    Ok(WarpAbResult {
+        without_warp,
+        with_warp,
+        restored_to_connected: was_connected,
+    })
+}
+
+/// Parses `netsh wlan show interfaces` output into a structured `WifiRssiSnapshot`.
+pub fn parse_netsh_wlan_snapshot(output: &str) -> Option<WifiRssiSnapshot> {
+    let mut band_label = String::new();
+    let mut channel = None;
+    let mut signal_percent = None;
+    let mut rssi_dbm = None;
+    let mut rx_mbps = None;
+    let mut tx_mbps = None;
+
+    for line in output.lines() {
+        let Some((k_raw, v_raw)) = line.split_once(':') else {
+            continue;
+        };
+        let key = k_raw.trim().to_ascii_lowercase();
+        let val = v_raw.trim();
+        if key == "band" && !val.is_empty() {
+            band_label = val.to_string();
+        } else if key == "channel" {
+            channel = val.parse::<u32>().ok();
+        } else if key == "signal" {
+            signal_percent = val.trim_end_matches('%').trim().parse::<u32>().ok();
+        } else if key == "rssi" {
+            rssi_dbm = val.split_whitespace().next().and_then(|s| s.parse::<i32>().ok());
+        } else if key.starts_with("receive rate") && !val.is_empty() {
+            rx_mbps = Some(val.to_string());
+        } else if key.starts_with("transmit rate") && !val.is_empty() {
+            tx_mbps = Some(val.to_string());
+        }
+    }
+
+    if signal_percent.is_none() && rssi_dbm.is_none() && band_label.is_empty() {
+        return None;
+    }
+
+    Some(WifiRssiSnapshot {
+        band_label,
+        channel,
+        signal_percent,
+        rssi_dbm,
+        rx_mbps,
+        tx_mbps,
+    })
+}
+
+/// Reads the live Wi-Fi signal quality & RSSI dBm from `netsh wlan show interfaces` (read-only).
+pub fn read_live_wifi_rssi() -> Option<WifiRssiSnapshot> {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let out = Command::new("netsh")
+        .args(["wlan", "show", "interfaces"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_netsh_wlan_snapshot(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Detects active non-system processes with open remote TCP connections (read-only, no driver).
+pub fn detect_active_network_apps(exclude_exes: &[String]) -> Vec<ActiveNetApp> {
+    use crate::win::{ProcessEnumerator, WinProcessEnumerator};
+    use std::collections::HashMap;
+    use windows::Win32::NetworkManagement::IpHelper::{
+        GetExtendedTcpTable, MIB_TCP_STATE_LISTEN, MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID,
+        TCP_TABLE_OWNER_PID_ALL,
+    };
+    use windows::Win32::Networking::WinSock::AF_INET;
+
+    let mut size: u32 = 0;
+    let err = unsafe {
+        GetExtendedTcpTable(
+            None,
+            &mut size,
+            false,
+            AF_INET.0 as u32,
+            TCP_TABLE_OWNER_PID_ALL,
+            0,
+        )
+    };
+    if err != 0 && err != ERROR_INSUFFICIENT_BUFFER.0 {
+        return Vec::new();
+    }
+    if size < size_of::<u32>() as u32 {
+        return Vec::new();
+    }
+
+    let word_count = (size as usize).div_ceil(size_of::<u32>()).max(4);
+    let mut buf = vec![0u32; word_count];
+    let mut actual_size = (buf.len() * size_of::<u32>()) as u32;
+    let err2 = unsafe {
+        GetExtendedTcpTable(
+            Some(buf.as_mut_ptr().cast::<c_void>()),
+            &mut actual_size,
+            false,
+            AF_INET.0 as u32,
+            TCP_TABLE_OWNER_PID_ALL,
+            0,
+        )
+    };
+    if err2 != 0 {
+        return Vec::new();
+    }
+
+    let buf_bytes = (actual_size as usize).min(buf.len() * size_of::<u32>());
+    if buf_bytes < size_of::<u32>() {
+        return Vec::new();
+    }
+
+    let table_ptr = buf.as_ptr().cast::<MIB_TCPTABLE_OWNER_PID>();
+    let num_entries = unsafe { (*table_ptr).dwNumEntries as usize };
+    let header_size = size_of::<u32>();
+    let max_rows = (buf_bytes.saturating_sub(header_size)) / size_of::<MIB_TCPROW_OWNER_PID>();
+    let count = num_entries.min(max_rows);
+    let rows_ptr = unsafe {
+        buf.as_ptr()
+            .cast::<u8>()
+            .add(header_size)
+            .cast::<MIB_TCPROW_OWNER_PID>()
+    };
+
+    let mut counts_by_pid: HashMap<u32, usize> = HashMap::new();
+    for idx in 0..count {
+        let row = unsafe { rows_ptr.add(idx).read_unaligned() };
+        if row.dwOwningPid == 0
+            || row.dwState == MIB_TCP_STATE_LISTEN.0 as u32
+            || row.dwRemoteAddr == 0
+            || row.dwRemotePort == 0
+        {
+            continue;
+        }
+        *counts_by_pid.entry(row.dwOwningPid).or_insert(0) += 1;
+    }
+
+    let Ok(procs) = WinProcessEnumerator.list_processes() else {
+        return Vec::new();
+    };
+    let mut by_exe: HashMap<String, ActiveNetApp> = HashMap::new();
+    for p in procs {
+        let Some(&conn_cnt) = counts_by_pid.get(&p.pid) else {
+            continue;
+        };
+        let exe = exe_basename(&p.name).to_string();
+        if exe.is_empty()
+            || crate::win::process::is_protected_process(p.pid, &exe)
+            || exe.eq_ignore_ascii_case("dping.exe")
+            || exclude_exes.iter().any(|x| x.eq_ignore_ascii_case(&exe))
+        {
+            continue;
+        }
+        let key = exe.to_ascii_lowercase();
+        let entry = by_exe.entry(key).or_insert(ActiveNetApp {
+            pid: p.pid,
+            exe_name: exe,
+            tcp_connections: 0,
+        });
+        entry.tcp_connections += conn_cnt;
+    }
+
+    let mut apps: Vec<ActiveNetApp> = by_exe.into_values().collect();
+    apps.sort_by(|a, b| b.tcp_connections.cmp(&a.tcp_connections));
+    apps.truncate(8);
+    apps
 }
 
 #[cfg(test)]
@@ -1424,5 +1788,29 @@ mod tests {
             parse_warp_status_output("something weird"),
             WarpState::Unknown(_)
         ));
+    }
+
+    #[test]
+    fn test_parse_netsh_wlan_snapshot_and_ab_stats() {
+        let sample = "\
+    Band                   : 5 GHz\r\n\
+    Channel                : 36\r\n\
+    Receive rate (Mbps)    : 1201\r\n\
+    Transmit rate (Mbps)   : 720.5\r\n\
+    Signal                 : 65%\r\n\
+    Rssi                   : -78\r\n";
+        let snap = parse_netsh_wlan_snapshot(sample).expect("must parse wlan");
+        assert_eq!(snap.band_label, "5 GHz");
+        assert_eq!(snap.channel, Some(36));
+        assert_eq!(snap.signal_percent, Some(65));
+        assert_eq!(snap.rssi_dbm, Some(-78));
+        assert_eq!(snap.rx_mbps.as_deref(), Some("1201"));
+
+        let stats = compute_ab_stats(&[Some(10.0), Some(20.0), None, Some(30.0)]);
+        assert_eq!(stats.samples, 4);
+        assert!((stats.avg_ms - 20.0).abs() < 0.01);
+        assert!((stats.max_ms - 30.0).abs() < 0.01);
+        assert!((stats.jitter_ms - 10.0).abs() < 0.01);
+        assert!((stats.loss_pct - 25.0).abs() < 0.01);
     }
 }

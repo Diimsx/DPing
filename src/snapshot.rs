@@ -39,6 +39,14 @@ pub struct WifiAutoconfBackup {
     pub previous_enabled: bool,
 }
 
+/// Saved Windows Power Plan and `NetworkThrottlingIndex` prior to Focus Mode activation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FocusModeBackup {
+    pub previous_power_scheme_guid: Option<String>,
+    pub previous_network_throttling_index: Option<u32>,
+    pub had_network_throttling_value: bool,
+}
+
 /// Identity tuple for a suspended background process, guarding against Windows PID reuse.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SuspendedProcessRecord {
@@ -62,6 +70,8 @@ pub struct SystemSnapshot {
     #[serde(default)]
     pub wifi_autoconf_backup: Option<WifiAutoconfBackup>,
     #[serde(default)]
+    pub focus_mode_backup: Option<FocusModeBackup>,
+    #[serde(default)]
     pub vpn_services: Vec<ServiceBackup>,
     #[serde(default)]
     pub suspended_vpn_processes: Vec<SuspendedProcessRecord>,
@@ -77,6 +87,8 @@ pub struct RecoveryPlan {
     pub vpn_services_to_restore: Vec<ServiceBackup>,
     pub dns_to_restore: Option<DnsBackup>,
     pub wifi_autoconf_to_restore: Option<WifiAutoconfBackup>,
+    #[serde(default)]
+    pub focus_mode_to_restore: Option<FocusModeBackup>,
     pub clear_qos: bool,
 }
 
@@ -208,6 +220,7 @@ pub fn plan_crash_recovery(snap: &SystemSnapshot, live: &[LiveProcessInfo]) -> R
         vpn_services_to_restore: snap.vpn_services.clone(),
         dns_to_restore: snap.dns_backup.clone(),
         wifi_autoconf_to_restore: snap.wifi_autoconf_backup.clone(),
+        focus_mode_to_restore: snap.focus_mode_backup.clone(),
         clear_qos: !snap.qos_policies_created.is_empty() || snap.previous_nla_value.is_some(),
     }
 }
@@ -261,6 +274,7 @@ mod tests {
                 previous_ipv4_dns: vec!["192.168.1.1".to_string()],
             }),
             wifi_autoconf_backup: None,
+            focus_mode_backup: None,
             vpn_services: Vec::new(),
             suspended_vpn_processes: Vec::new(),
         };
@@ -348,6 +362,7 @@ mod tests {
             adapter_power_tweak: Some(("eth0".to_string(), "1".to_string())),
             dns_backup: None,
             wifi_autoconf_backup: None,
+            focus_mode_backup: None,
             vpn_services: Vec::new(),
             suspended_vpn_processes: Vec::new(),
         };

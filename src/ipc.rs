@@ -871,11 +871,13 @@ mod tests {
             current_loss_pct: 0.0,
             rollback_clean: true,
             wifi_scan_paused: false,
+            focus_mode_active: false,
             status_headline: "DPing — Game aktif & koneksi stabil".to_string(),
             recommended_actions: Vec::new(),
             vpn_disabled_names: Vec::new(),
             active_dns_override: Vec::new(),
             active_dns_interface: None,
+            top_bandwidth_apps: Vec::new(),
             latest_report: None,
         }
     }
